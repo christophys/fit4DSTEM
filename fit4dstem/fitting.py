@@ -111,24 +111,101 @@ class DetectorModel:
         ap = 0.5 * erfc((rq - r) / (math.sqrt(2) * max(cal.edge_px, 0.3)))
         return Geometry(pix, gi, k[:, 0], k[:, 1], ap.astype(np.float32))
 
-    def curves(self, t_nm, u, w):
+    def curves(self, t_nm, u, w, window=None):
+        """Rocking curves of all libraries (dict); with ``window`` (index range of the direction grid, see
+        :meth:`window`) only that part.  The last results are cached (the optimizer evaluates the residuals and the
+        Jacobian at the same point)."""
+        key = (float(t_nm), float(u), float(w), None if window is None else tuple(window))
+        cache = self._cache_get(key)
+        if cache is not None:
+            return cache[0]
+        out = self._curves_nocache(t_nm, u, w, window)
+        self._cache_put(key, (out,))
+        return out
+
+    def _cache_get(self, key):
+        c = getattr(self, "_ccache", None)
+        if c is None:
+            import collections
+            self._ccache = c = collections.OrderedDict()
+            self._clock = threading.Lock()
+        with self._clock:
+            v = c.get(key)
+            if v is not None:
+                c.move_to_end(key)
+            return v
+
+    def _cache_put(self, key, value, n=8):
+        with self._clock:
+            self._ccache[key] = value
+            while len(self._ccache) > n:
+                self._ccache.popitem(last=False)
+
+    def _curves_nocache(self, t_nm, u, w, window=None):
         out = {}
         for nm, lib in self.libs.items():
-            c = lib.curves(t_nm * 10.0 / lib.Lz, u, w)
+            c = lib.curves(t_nm * 10.0 / lib.Lz, u, w, window)
             sel = self.sel[nm]
             out[nm] = c if (len(sel) == len(c) and np.all(sel == np.arange(len(c)))) else c[sel]
+        if window is not None:
+            out["__window__"] = tuple(window)
         return out
+
+    def curves_derivs(self, t_nm, u, w, window=None):
+        """Rocking curves (dict, as :meth:`curves`) and their derivatives (dicts) with respect to t (per nm), u and w
+        (per pm)."""
+        key = ("d", float(t_nm), float(u), float(w), None if window is None else tuple(window))
+        self._cache_get(key)
+        hit = self._ccache.get(key)
+        if hit is not None:
+            return hit
+        C, Dt, Du, Dw = {}, {}, {}, {}
+        for nm, lib in self.libs.items():
+            c, dn, du, dw = lib.curves_derivs(t_nm * 10.0 / lib.Lz, u, w, window)
+            sel = self.sel[nm]
+            full = len(sel) == len(c) and np.all(sel == np.arange(len(c)))
+            pick = (lambda a: a) if full else (lambda a, sel=sel: a[sel])
+            C[nm], Dt[nm], Du[nm], Dw[nm] = pick(c), pick(dn) * np.float32(10.0 / lib.Lz), pick(du), pick(dw)
+        if window is not None:
+            for d in (C, Dt, Du, Dw):
+                d["__window__"] = tuple(window)
+        self._cache_put(key, (C, Dt, Du, Dw))
+        self._cache_put((float(t_nm), float(u), float(w), None if window is None else tuple(window)), (C,))
+        return C, Dt, Du, Dw
+
+    def window(self, geo, tilt, margin=1.5):
+        """Index range (i0, i1, j0, j1) of the direction grid needed for the pixels of geo at the given tilt
+        (+- margin mrad).  All libraries share the direction grid of the first one."""
+        k = self.libs[self.names[0]].k
+        dk = k[1] - k[0]
+        lo_x, hi_x = geo.kx.min() - tilt[0] - margin, geo.kx.max() - tilt[0] + margin
+        lo_y, hi_y = geo.ky.min() - tilt[1] - margin, geo.ky.max() - tilt[1] + margin
+        n = len(k)
+
+        def rng(lo, hi):
+            i0 = int(np.clip(np.floor((lo - k[0]) / dk), 0, n - 2))
+            i1 = int(np.clip(np.ceil((hi - k[0]) / dk) + 1, i0 + 2, n))
+            return i0, i1
+        return rng(lo_x, hi_x) + rng(lo_y, hi_y)
+
+    def covers(self, window, geo, tilt):
+        """True if the window contains all directions needed for geo at this tilt."""
+        k = self.libs[self.names[0]].k
+        need = self.window(geo, tilt, margin=0.0)
+        return (need[0] >= window[0] and need[1] <= window[1] and need[2] >= window[2] and need[3] <= window[3]) \
+            or (window[0] == 0 and window[2] == 0 and window[1] == len(k) and window[3] == len(k))
 
     def render(self, curves, geo, tilt, frac=None):
         """Intensity (fraction of the incident beam, before scaling) on the pixels of geo."""
         kx = geo.kx - tilt[0]
         ky = geo.ky - tilt[1]
+        win = curves.get("__window__")
         if len(self.names) == 1 or frac is None:
             lib = self.libs[self.names[0]]
-            return lib.sample(curves[self.names[0]], geo.gi, kx, ky) * geo.ap
+            return lib.sample(curves[self.names[0]], geo.gi, kx, ky, win) * geo.ap
         f = float(np.clip(frac, 0, 1))
-        a = self.libs[self.names[0]].sample(curves[self.names[0]], geo.gi, kx, ky)
-        b = self.libs[self.names[1]].sample(curves[self.names[1]], geo.gi, kx, ky)
+        a = self.libs[self.names[0]].sample(curves[self.names[0]], geo.gi, kx, ky, win)
+        b = self.libs[self.names[1]].sample(curves[self.names[1]], geo.gi, kx, ky, win)
         return ((1 - f) * a + f * b) * geo.ap
 
     def limits(self):
@@ -198,24 +275,44 @@ class FitOptions:
     max_nfev: int = 60
     t_grid_step_nm: float = 1.0
     seed_uw: tuple = (-25.0, 0.0, 25.0)
-    seed_tilt: tuple = (-1.0, 0.0, 1.0)
+    seed_tilt: tuple = (-1.0, 0.0, 1.0)     # (unused since the staged global search; kept for old settings)
+    seed_tilt_step: float = 2.0             # mrad, tilt grid of the global search (whole range of the library)
     gain: float = 1.0              # detector counts per electron
     refine_lattice: bool = True    # model-based refinement of beam position and disc lattice (strain, field)
+    t_range: tuple = None          # (min, max) thickness in nm (default: the range of the libraries)
+    window_margin_mrad: float = 1.5  # local fits interpolate the rocking curves only where the pattern needs them
 
 
 class PatternFitter:
     def __init__(self, model: DetectorModel, options: FitOptions = None):
         self.model = model
         self.opt = options or FitOptions()
-        self.lim = model.limits()
+        self.lim = dict(model.limits())
+        if self.opt.t_range is not None:                 # e.g. from EELS (t / lambda)
+            lo, hi = self.lim["t"]
+            a, b = float(self.opt.t_range[0]), float(self.opt.t_range[1])
+            self.lim["t"] = (max(lo, min(a, b)), min(hi, max(a, b)))
+            if self.lim["t"][1] - self.lim["t"][0] < 0.5:
+                raise ValueError(f"thickness range {self.opt.t_range} nm is outside the libraries ({lo:.1f}-{hi:.1f} nm)")
         self.nparam = 6 if (self.opt.mixture and len(model.names) > 1) else 5
 
     # ---------------------------------------------------------------- objective
+    def _curves(self, red, p):
+        """Rocking curves for p on the part of the direction grid this pattern needs (window kept on the reduced
+        pattern and renewed when the tilt leaves it)."""
+        t, tx, ty, u, w = p[:5]
+        win = getattr(red, "_window", None)
+        if win is None or not self.model.covers(win, red.geo, (tx, ty)):
+            win = self.model.window(red.geo, (tx, ty), margin=self.opt.window_margin_mrad)
+            red._window = win
+        return self.model.curves(t, u, w, win)
+
     def predict(self, red: Reduced, p, curves=None):
         t, tx, ty, u, w = p[:5]
         f = p[5] if self.nparam == 6 else None
-        if curves is None:
-            curves = self.model.curves(t, u, w)
+        if curves is None or ("__window__" in curves and not self.model.covers(curves["__window__"], red.geo,
+                                                                               (tx, ty))):
+            curves = self._curves(red, p)
         I = self.model.render(curves, red.geo, (tx, ty), f)
         s, b, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
         return M, s, b
@@ -246,7 +343,15 @@ class PatternFitter:
             return self.residuals(red, p)
 
         def jac(p):
-            curves0 = self.model.curves(p[0], p[3], p[4])
+            # rocking curves and their derivatives in t, u, w in one pass; the finite differences then only change
+            # the curves linearly (C + h dC) instead of interpolating the library again
+            t, tx, ty, u, w = p[:5]
+            win = getattr(red, "_window", None)
+            if win is None or not self.model.covers(win, red.geo, (tx, ty)):
+                win = self.model.window(red.geo, (tx, ty), margin=self.opt.window_margin_mrad)
+                red._window = win
+            curves0, Dt, Du, Dw = self.model.curves_derivs(t, u, w, win)
+            deriv = {0: Dt, 3: Du, 4: Dw}
             r0 = self.residuals(red, p, curves0)
             J = np.empty((len(r0), self.nparam))
             for i in range(self.nparam):
@@ -255,7 +360,12 @@ class PatternFitter:
                 if q[i] + h > hi[i]:
                     h = -h
                 q[i] += h
-                cv = curves0 if i in (1, 2, 5) else None       # tilt and fraction re-use the rocking curves
+                if i in deriv:
+                    D = deriv[i]
+                    cv = {k: (v + np.float32(h) * D[k] if k != "__window__" else v) for k, v in curves0.items()}
+                    cv = {k: (np.maximum(v, 0.0) if k != "__window__" else v) for k, v in cv.items()}
+                else:
+                    cv = curves0                                # tilt and fraction re-use the rocking curves
                 J[:, i] = (self.residuals(red, q, cv) - r0) / h
             return J
         return fun, jac
@@ -280,27 +390,72 @@ class PatternFitter:
             sig = None
         return r.x, float(2 * r.cost), sig
 
-    def global_search(self, red, n_best=3, tilt_guess=(0.0, 0.0)):
-        """Grid search over thickness, displacement and tilt (curves computed once per (t, u, w))."""
+    def _grid_cost(self, red, y_a, t, u, w, tilts, fr):
+        cv = self.model.curves(t, u, w)
+        out = []
+        for tx, ty in tilts:
+            for f in fr:
+                I = self.model.render(cv, red.geo, (tx, ty), f)
+                _, _, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
+                r = y_a - _anscombe(M)
+                out.append((float(r @ r), [t, tx, ty, u, w] + ([] if f is None else [f])))
+        return out
+
+    def global_search(self, red, n_best=3, tilt_guess=None):
+        """Grid search in stages (the crystal tilt may be anywhere in the range of the library, several mrad for a
+        bent lamella; seeding only near zero tilt finds wrong minima):
+
+        1. thickness (step 3 t_grid_step) x tilt over the whole range (step seed_tilt_step) at u = w = 0;
+        2. finer thickness and tilt around the best candidates;
+        3. displacement seeds (seed_uw) at the best (t, tilt) candidates.
+        With ``tilt_guess`` (e.g. the tilt of a fitted neighbour) stage 1 is limited to +-2 steps around it."""
         L = self.lim
-        ts = np.arange(L["t"][0], L["t"][1] + 1e-9, self.opt.t_grid_step_nm)
-        uws = [(u, w) for u in self.opt.seed_uw for w in self.opt.seed_uw]
-        tilts = [(tilt_guess[0] + a, tilt_guess[1] + b) for a in self.opt.seed_tilt for b in self.opt.seed_tilt]
         fr = [None] if self.nparam == 5 else [0.0, 1.0]
-        res = []
         y_a = _anscombe(red.y)
+        tmax = float(L["tilt"])
+        step = self.opt.seed_tilt_step
+        if tilt_guess is None:
+            ax = np.arange(-np.floor(tmax / step) * step, tmax + 1e-9, step)
+            tilts = [(a, b) for a in ax for b in ax if np.hypot(a, b) <= tmax + 1e-9]
+        else:
+            tilts = [(np.clip(tilt_guess[0] + a, -tmax, tmax), np.clip(tilt_guess[1] + b, -tmax, tmax))
+                     for a in step * np.arange(-2, 3) for b in step * np.arange(-2, 3)]
+        dt = self.opt.t_grid_step_nm
+        ts = np.arange(L["t"][0], L["t"][1] + 1e-9, 3 * dt)
+        u0 = float(np.clip(0.0, L["u"][0], L["u"][1]))
+        w0 = float(np.clip(0.0, L["w"][0], L["w"][1]))
+        res = []
         for t in ts:
-            for u, w in uws:
-                cv = self.model.curves(t, u, w)
-                for tx, ty in tilts:
-                    for f in fr:
-                        I = self.model.render(cv, red.geo, (tx, ty), f)
-                        _, _, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
-                        r = y_a - _anscombe(M)
-                        p = [t, tx, ty, u, w] + ([] if f is None else [f])
-                        res.append((float(r @ r), p))
+            res += self._grid_cost(red, y_a, t, u0, w0, tilts, fr)
         res.sort(key=lambda a: a[0])
-        return [np.array(p) for _, p in res[:n_best]]
+        # 2. refine around the best distinct candidates
+        stage2 = []
+        seen = []
+        for _c, p in res:
+            key = (round(p[0] / (6 * dt)), round(p[1] / (2 * step)), round(p[2] / (2 * step)))
+            if key in seen:
+                continue
+            seen.append(key)
+            t0, tx0, ty0 = p[0], p[1], p[2]
+            tl = [(np.clip(tx0 + a, -tmax, tmax), np.clip(ty0 + b, -tmax, tmax))
+                  for a in (-step / 2, 0, step / 2) for b in (-step / 2, 0, step / 2)]
+            for t in np.arange(max(L["t"][0], t0 - 2 * dt), min(L["t"][1], t0 + 2 * dt) + 1e-9, dt):
+                stage2 += self._grid_cost(red, y_a, t, u0, w0, tl, fr)
+            if len(seen) >= 3:
+                break
+        stage2.sort(key=lambda a: a[0])
+        # 3. displacement seeds at the best (t, tilt)
+        out = []
+        for _c, p in stage2[:2]:
+            for u in self.opt.seed_uw:
+                for w in self.opt.seed_uw:
+                    uu = float(np.clip(u, L["u"][0], L["u"][1]))
+                    ww = float(np.clip(w, L["w"][0], L["w"][1]))
+                    out += self._grid_cost(red, y_a, p[0], uu, ww, [(p[1], p[2])],
+                                           [None] if self.nparam == 5 else [p[5]])
+        out += stage2[:n_best]
+        out.sort(key=lambda a: a[0])
+        return [np.array(p) for _, p in out[:n_best]]
 
     def refine_lattice(self, red, p, c, G, max_nfev=30):
         """Model-based refinement of the beam position c and the lattice G of a pattern (structural parameters p

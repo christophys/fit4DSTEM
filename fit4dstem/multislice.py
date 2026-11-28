@@ -295,27 +295,69 @@ class Library:
 
     # ------------------------------------------------------------------ interpolation
     @staticmethod
-    def _cr_weights(x, axis):
-        """Catmull-Rom indices (4) and weights for x on a (possibly non-uniform) axis (clamped)."""
+    def _cr_weights(x, axis, deriv=False):
+        """Catmull-Rom indices (4) and weights for x on a (possibly non-uniform) axis (clamped).  With deriv=True
+        also the weights of the derivative d/dx."""
         n = len(axis)
+        if n == 1:                                      # a single value (e.g. a library without displacements)
+            return (np.array([0]), np.array([1.0]), np.array([0.0])) if deriv else (np.array([0]), np.array([1.0]))
+        inside = axis[0] <= x <= axis[-1]
         x = float(np.clip(x, axis[0], axis[-1]))
         i = int(np.clip(np.searchsorted(axis, x) - 1, 0, n - 2))
-        t = (x - axis[i]) / (axis[i + 1] - axis[i])
+        h = axis[i + 1] - axis[i]
+        t = (x - axis[i]) / h
         if n < 4:
-            return np.array([i, i + 1]), np.array([1 - t, t])
-        t2, t3 = t * t, t * t * t
-        w = np.array([-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1, -1.5 * t3 + 2 * t2 + 0.5 * t,
-                      0.5 * t3 - 0.5 * t2])
-        idx = np.array([i - 1, i, i + 1, i + 2])
-        # clamp at the ends (duplicate end points)
-        idx = np.clip(idx, 0, n - 1)
-        return idx, w
+            idx, w, dw = np.array([i, i + 1]), np.array([1 - t, t]), np.array([-1.0, 1.0]) / h
+        else:
+            t2, t3 = t * t, t * t * t
+            w = np.array([-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1, -1.5 * t3 + 2 * t2 + 0.5 * t,
+                          0.5 * t3 - 0.5 * t2])
+            dw = np.array([-1.5 * t2 + 2 * t - 0.5, 4.5 * t2 - 5 * t, -4.5 * t2 + 4 * t + 0.5, 1.5 * t2 - t]) / h
+            # clamp at the ends (duplicate end points)
+            idx = np.clip(np.array([i - 1, i, i + 1, i + 2]), 0, n - 1)
+        if not inside:
+            dw = np.zeros_like(dw)
+        return (idx, w, dw) if deriv else (idx, w)
 
-    def curves(self, n_cells, u_pm, w_pm):
-        """Rocking curves [ng, nk, nk] (float32) at a continuous thickness (cells) and displacement."""
+    def curves_derivs(self, n_cells, u_pm, w_pm, window=None):
+        """Rocking curves and their derivatives with respect to the thickness (per cell) and the displacements
+        (per pm), in one pass over the library blocks: (C, dC/dn, dC/du, dC/dw), each [ng, nkx, nky]."""
+        iu, wu, du = self._cr_weights(u_pm, self.u, True)
+        iw, ww, dw = self._cr_weights(w_pm, self.w, True)
+        inn, wn, dn = self._cr_weights(n_cells, self.cells.astype(float), True)
+        sx = slice(None) if window is None else slice(window[0], window[1])
+        sy = slice(None) if window is None else slice(window[2], window[3])
+        wn32, dn32 = wn.astype(np.float32), dn.astype(np.float32)
+        C = Dn = Du = Dw = None
+        for a, (wa, da) in enumerate(zip(wu, du)):
+            for b, (wb, db) in enumerate(zip(ww, dw)):
+                if wa == 0 and da == 0 and wb == 0 and db == 0:
+                    continue
+                blk = self.data[iu[a], iw[b], inn, :, sx, sy].astype(np.float32)
+                v = np.tensordot(wn32, blk, axes=(0, 0))
+                d = np.tensordot(dn32, blk, axes=(0, 0))
+                terms = (v * np.float32(wa * wb), d * np.float32(wa * wb), v * np.float32(da * wb),
+                         v * np.float32(wa * db))
+                if C is None:
+                    C, Dn, Du, Dw = terms
+                else:
+                    C, Dn, Du, Dw = C + terms[0], Dn + terms[1], Du + terms[2], Dw + terms[3]
+        neg = C < 0
+        if neg.any():
+            C = np.maximum(C, 0.0)
+            for D in (Dn, Du, Dw):
+                D[neg] = 0.0
+        return C, Dn, Du, Dw
+
+    def curves(self, n_cells, u_pm, w_pm, window=None):
+        """Rocking curves [ng, nk, nk] (float32) at a continuous thickness (cells) and displacement.  With
+        ``window = (i0, i1, j0, j1)`` only that part of the direction grid is interpolated (much faster when the
+        library covers a wide tilt range); sample it with the same window."""
         iu, wu = self._cr_weights(u_pm, self.u)
         iw, ww = self._cr_weights(w_pm, self.w)
         inn, wn = self._cr_weights(n_cells, self.cells.astype(float))
+        sx = slice(None) if window is None else slice(window[0], window[1])
+        sy = slice(None) if window is None else slice(window[2], window[3])
         out = None
         for a, wa in zip(iu, wu):
             if wa == 0:
@@ -323,24 +365,27 @@ class Library:
             for b, wb in zip(iw, ww):
                 if wb == 0:
                     continue
-                blk = self.data[a, b][inn].astype(np.float32)          # [4, ng, nk, nk]
+                blk = self.data[a, b, inn, :, sx, sy].astype(np.float32)   # [4, ng, nkx, nky]
                 s = np.tensordot(wn.astype(np.float32), blk, axes=(0, 0)) * np.float32(wa * wb)
                 out = s if out is None else out + s
         return np.maximum(out, 0.0)
 
-    def sample(self, curves, gi, kx, ky):
+    def sample(self, curves, gi, kx, ky, window=None):
         """Bilinear sampling of curves[gi] at incident directions (kx, ky) mrad (arrays of equal length)."""
-        return sample_curves(curves, self.k, gi, kx, ky)
+        if window is None:
+            return sample_curves(curves, self.k, gi, kx, ky)
+        return sample_curves(curves, self.k[window[0]:window[1]], gi, kx, ky, self.k[window[2]:window[3]])
 
 
-def sample_curves(curves, k_axis, gi, kx, ky):
-    """Bilinear sampling of rocking curves [ng, nk, nk] on the square direction grid k_axis (mrad)."""
-    k0, dk = k_axis[0], k_axis[1] - k_axis[0]
-    fx = (kx - k0) / dk
-    fy = (ky - k0) / dk
-    n = len(k_axis)
-    x0 = np.clip(np.floor(fx).astype(int), 0, n - 2)
-    y0 = np.clip(np.floor(fy).astype(int), 0, n - 2)
+def sample_curves(curves, k_axis, gi, kx, ky, ky_axis=None):
+    """Bilinear sampling of rocking curves [ng, nkx, nky] on the direction grid k_axis (mrad; ky_axis for the second
+    axis if it differs, e.g. a window of the grid)."""
+    ky_axis = k_axis if ky_axis is None else ky_axis
+    dk = k_axis[1] - k_axis[0]
+    fx = (kx - k_axis[0]) / dk
+    fy = (ky - ky_axis[0]) / dk
+    x0 = np.clip(np.floor(fx).astype(int), 0, len(k_axis) - 2)
+    y0 = np.clip(np.floor(fy).astype(int), 0, len(ky_axis) - 2)
     tx = np.clip(fx - x0, 0, 1)
     ty = np.clip(fy - y0, 0, 1)
     c = curves

@@ -134,6 +134,7 @@ class App:
         self.coarse_frames = None
         self.coarse_meas = None
         self.zone_cands = []
+        self.zone_note = ""
         self.ref_centres = None
         self.descan = None
         self.deflection = None
@@ -195,6 +196,7 @@ class App:
         self.w_gain = W.FloatText(value=1.0, description="counts per electron", style=_S, layout=_LS())
         self.w_zone = W.Dropdown(options=list(cr.ZONES), value="[110]", description="zone axis", style=_S,
                                  layout=_LS())
+        self.w_zone.observe(lambda ch: self.cal is not None and self._update_zone_candidates(), names="value")
         mats = []
         self.w_mat = {}
         for name, m in cr.MATERIALS.items():
@@ -626,16 +628,17 @@ class App:
             fr = ds.frames(pos)
             self.coarse_frames, self.coarse_pos = fr, pos
             self.job.progress(0.5, "lattice")
-            cal = calm.initial_calibration(fr, r_guess=self.w_r.value or None)
+            cal = calm.initial_calibration(fr, r_guess=self.w_r.value or None, log=self.log)
             cal.coarse_positions = pos
             self.cal = cal
+            self._vacuum_radius()
             self.w_bg_show.max = len(pos) - 1
             m = cal.measure(fr[len(fr) // 2])
             pts = cal.distortion.forward(m["c"] + m["hk"] @ m["G"].T) if m["n"] else None
             self.w_cal_img1.value = plots.pattern(fr[len(fr) // 2], points=pts, radius=cal.radius_px,
                                                   lattice=(m["c"], m["G"]), title="discs and lattice")
             self._update_zone_candidates()
-            self.w_cal_info.value = "<small>" + cal.summary() + "</small>"
+            self._show_cal_info()
             self.log("lattice: " + cal.summary())
         self.job.run(work)
 
@@ -646,22 +649,95 @@ class App:
             out[name] = cr.Material(name, m0.A, float(a.value), float(c.value), m0.r_eq, m0.r_ap)
         return out
 
-    def _update_zone_candidates(self):
+    def _vacuum_radius(self):
+        """Disc radius (px, half maximum of the edge) of the vacuum reference, if one is open (for the angular scale
+        alpha / R); cached per reference data set."""
+        dr = self.ds_ref
+        if dr is None or self.cal is None:
+            return None
+        key = id(dr)
+        if getattr(self, "_vac_r", (None, None))[0] != key:
+            try:
+                f = np.asarray(dr.frame(dr.scan_shape[0] // 2, dr.scan_shape[1] // 2), np.float32)
+                r0 = self.cal.radius_px or 6.0
+                c0 = ref.centre_of_disc(f, r0, 1.0)
+                R, w, _, _ = calm.edge_profile(f, [c0], r0)
+                if f.shape != tuple(self.cal.det_shape) and self.ds is not None:
+                    R *= 1.0                      # same pixel size (frames may be cropped)
+                self._vac_r = (key, float(R) if 0.5 * r0 < R < 2.0 * r0 else None)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"disc radius of the vacuum reference not measured: {e}")
+                self._vac_r = (key, None)
+        return self._vac_r[1]
+
+    def _expected_mrad_per_px(self):
+        """(mrad/px expected from the convergence semi-angle and the disc radius, relative tolerance, source)."""
+        alpha = float(self.w_alpha.value or 0)
+        if alpha <= 0 or self.cal is None:
+            return None, None, ""
+        Rv = self._vacuum_radius()
+        if Rv:
+            return alpha / Rv, 0.12, f"alpha {alpha:g} mrad / vacuum disc radius {Rv:.2f} px"
+        return alpha / self.cal.radius_px, 0.25, f"alpha {alpha:g} mrad / disc radius {self.cal.radius_px:.2f} px"
+
+    def _zone_scan(self, zone):
+        """Candidates (crystal axes for the detector lattice) for one zone, ranked by lattice misfit and by agreement
+        with the angular scale expected from alpha / disc radius."""
         cal = self.cal
         mat = self._materials()["BaTiO3"]
-        hk, g = cr.reflections(mat, self.w_zone.value, 0.8)
+        hk, g = cr.reflections(mat, zone, 0.8)
         g = g[np.hypot(*g.T) > 0]
-        cands = calm.zone_candidates(cal.G0, g)
+        cands = calm.zone_candidates(cal.G0, g, tol=0.07)        # projector / detector anisotropy of a few %
         lam = cr.wavelength_A(self.w_E.value * 1e3)
+        mpp0, tol, _ = self._expected_mrad_per_px()
+        for c in cands:
+            c["mrad_per_px"] = lam * 1e3 / c["px_per_invA"]
+            c["scale_dev"] = float(np.log(c["mrad_per_px"] / mpp0)) if mpp0 else 0.0
+            c["consistent"] = (abs(c["scale_dev"]) <= np.log(1 + tol)) if mpp0 else True
+            c["rank"] = c["score"] + (2.0 * abs(c["scale_dev"]) if mpp0 else 0.0)
+        cands.sort(key=lambda c: (not c["consistent"], c["rank"]))
+        return cands
+
+    def _update_zone_candidates(self):
+        cal = self.cal
+        if cal is None:
+            return
+        zone = self.w_zone.value
+        cands = self._zone_scan(zone)
         self.zone_cands = cands[:16]
+        mpp0, tol, src = self._expected_mrad_per_px()
         opts = []
         for i, c in enumerate(self.zone_cands):
             M = c["M"]
             gy = M @ np.array([0, 1.0])
             ang = np.degrees(np.arctan2(-gy[0], gy[1]))
-            opts.append((f"#{i}: {lam * 1e3 / c['px_per_invA']:.4f} mrad/px, growth [001] at {ang:.0f}° "
-                         f"{'(mirrored)' if np.linalg.det(M) < 0 else ''}, misfit {c['score']:.3f}", i))
+            flag = "" if c["consistent"] else f"  ✗ scale {100 * (np.exp(c['scale_dev']) - 1):+.0f} %"
+            opts.append((f"#{i}: {c['mrad_per_px']:.4f} mrad/px (alpha = {c['mrad_per_px'] * cal.radius_px:.2f} "
+                         f"mrad), growth [001] at {ang:.0f}° {'(mirrored)' if np.linalg.det(M) < 0 else ''}, "
+                         f"misfit {c['score']:.3f}{flag}", i))
         self.w_zone_c.options = opts
+        # the other zone axes: does one of them explain the pattern better?
+        note = ""
+        if mpp0:
+            best_here = next((c for c in cands if c["consistent"] and c["score"] < 0.1), None)
+            others = []
+            for z in cr.ZONES:
+                if z == zone:
+                    continue
+                cz = next((c for c in self._zone_scan(z) if c["consistent"] and c["score"] < 0.1), None)
+                if cz is not None:
+                    others.append((z, cz))
+            if best_here is None and others:
+                z, cz = min(others, key=lambda t: t[1]["rank"])
+                note = (f"the disc lattice does not fit zone {zone} at the expected scale ({mpp0:.3f} mrad/px from "
+                        f"{src}), but zone <b>{z}</b> does ({cz['mrad_per_px']:.3f} mrad/px, misfit "
+                        f"{cz['score']:.3f}): set the zone axis in tab 1 to {z} (and use libraries for {z})")
+            elif best_here is None:
+                note = (f"no assignment of zone {zone} matches the expected scale {mpp0:.3f} mrad/px ({src}); check "
+                        f"the convergence angle and the zone axis")
+        self.zone_note = note
+        if note:
+            self.log("zone axis: " + re.sub("<[^>]+>", "", note))
         if opts:
             self.w_zone_c.value = 0
             self._zone_changed()
@@ -682,7 +758,13 @@ class App:
                       y=M @ np.array([0, 1.0]) / np.linalg.norm(M @ np.array([0, 1.0])) * L)
             self.w_cal_img2.value = plots.pattern(self.coarse_frames[len(self.coarse_frames) // 2], axes=ax,
                                                   title="crystal axes (choose the orientation above)")
-        self.w_cal_info.value = "<small>" + self.cal.summary() + "</small>"
+        self._show_cal_info()
+
+    def _show_cal_info(self):
+        if self.cal is None:
+            return
+        self.w_cal_info.value = "<small>" + self.cal.summary() + "</small>" + (
+            f"<br><span style='color:#b00020'>⚠ {self.zone_note}</span>" if self.zone_note else "")
 
     def _fit_distortion(self):
         if not self._need("cal"):
@@ -696,7 +778,7 @@ class App:
                                                        distortion_order=self.w_dist_order.value, log=self.log)
             self.w_cal_img2.value = plots.distortion_field(cal.distortion, cal.det_shape)
             self._update_zone_candidates()
-            self.w_cal_info.value = "<small>" + cal.summary() + "</small>"
+            self._show_cal_info()
         self.job.run(work)
 
     def _bg_masks(self):
@@ -784,7 +866,7 @@ class App:
             if self.descan is not None:
                 self._update_deflection()
             self._show_beam_maps("full pass")
-            self.w_cal_info.value = "<small>" + cal.summary() + "</small>"
+            self._show_cal_info()
         self.job.run(work)
 
     def _reference(self):
@@ -819,7 +901,7 @@ class App:
                 calm.apply_interpolated(cal, self.ds.scan_shape)
             self._update_deflection()
             self._show_beam_maps(cal.centre_map_source)
-            self.w_cal_info.value = "<small>" + cal.summary() + "</small>"
+            self._show_cal_info()
         self.job.run(work)
 
     def _update_deflection(self):
@@ -889,7 +971,7 @@ class App:
         self.w_lib_info = W.HTML()
         # library builder
         self.w_b_mat = W.Dropdown(options=list(cr.MATERIALS), description="material", style=_S, layout=_LS())
-        self.w_b_tilt = W.FloatText(value=2.0, description="max. tilt (mrad)", style=_S, layout=_LS())
+        self.w_b_tilt = W.FloatText(value=4.0, description="max. tilt (mrad)", style=_S, layout=_LS())
         self.w_b_step = W.FloatText(value=0.5, description="direction step (mrad)", style=_S, layout=_LS())
         self.w_b_gmax = W.FloatText(value=1.2, description="g max (1/Å)", style=_S, layout=_LS())
         self.w_b_tmax = W.FloatText(value=50.0, description="max. thickness (nm)", style=_S, layout=_LS())
@@ -902,12 +984,17 @@ class App:
         self.w_b_est.on_click(lambda _: self._lib_estimate())
         self.w_b_go = W.Button(description="build library", icon="cogs", button_style="warning")
         self.w_b_go.on_click(lambda _: self._lib_build())
+        self.w_b_survey = W.Button(description="survey crystal tilt (quick)", icon="compass",
+                                   layout=W.Layout(width="230px"),
+                                   tooltip="builds a small library (one structure, wide tilt range, ~2 min) and fits a "
+                                           "few coarse patterns: tells how large the max. tilt must be")
+        self.w_b_survey.on_click(lambda _: self._tilt_survey())
         builder = W.VBox([W.HTML("Rocking-curve library by plane-wave multislice (analytic Peng potentials with "
                                  "Debye–Waller factors; independent of the probe, focus and position). The "
                                  "direction radius is the convergence semi-angle + max. tilt + 1 mrad."),
                           W.HBox([self.w_b_mat, self.w_b_tilt]), W.HBox([self.w_b_step, self.w_b_gmax]),
                           W.HBox([self.w_b_tmax, self.w_b_samp]), self.w_b_uw, W.HBox([self.w_b_abs, self.w_b_dev]),
-                          W.HBox([self.w_b_est, self.w_b_go])])
+                          W.HBox([self.w_b_survey, self.w_b_est, self.w_b_go])])
         acc_b = W.Accordion(children=[builder])
         acc_b.set_title(0, "build a library")
         acc_b.selected_index = None
@@ -923,6 +1010,9 @@ class App:
                                          layout=_LS())
         self.w_threads = W.BoundedIntText(value=1, min=1, max=64, description="threads", style=_S, layout=_LS())
         self.w_tstep = W.FloatText(value=2.0, description="seed thickness step (nm)", style=_S, layout=_LS())
+        self.w_trange = W.Text(value="", description="thickness range (nm)", placeholder="min, max (e.g. from EELS)",
+                               style=_S, layout=_LS(),
+                               tooltip="restricts the fitted crystal thickness; empty: range of the libraries")
         self.w_test_y = W.BoundedIntText(value=0, min=0, max=100000, description="test pattern y", style=_S,
                                          layout=_LS())
         self.w_test_x = W.BoundedIntText(value=0, min=0, max=100000, description="x", style=_S, layout=_LS())
@@ -995,7 +1085,7 @@ class App:
             self.w_lib["SrTiO3"], W.HBox([self.w_lib_load]), self.w_lib_info, store_box, acc_b,
             W.HTML("<b>Fit</b> (thickness, tilt, Ti displacement u (in-plane) and w (growth), SrTiO3 fraction)"),
             W.HBox([self.w_mix, self.w_refl]), W.HBox([self.w_sbin, self.w_roi]),
-            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]),
+            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]), W.HBox([self.w_trange]),
             W.HTML("<small>Recommended order: test fit → refine disc radius/edge (if no vacuum reference) → "
                    "refine distortion → full pass (tab 2) → fit map.</small>"),
             W.HBox([self.w_test_y, self.w_test_x, self.w_test]), W.HBox([self.w_ap, self.w_dm, self.w_fit]),
@@ -1317,6 +1407,75 @@ class App:
                  f"{len(p['u_pm']) ** 2} structures: about {tot / 60:.0f} min, {size:.2f} GB (memory and file)"
                  f"{free}")
 
+    def _tilt_survey(self, max_tilt=10.0, n_patterns=16):
+        """Crystal tilt of a few coarse patterns from a quick library (one structure, wide direction range): a bent
+        lamella can be tilted by several mrad, beyond the range of a library built for small tilts, and the fits then
+        end in wrong minima.  Sets the max. tilt of the library builder."""
+        if not self._need("cal"):
+            return
+        if not self.cal.mrad_per_px:
+            self.log("assign the crystal axes first (tab 2)")
+            return
+
+        def work():
+            p = self._lib_params()
+            radius = self.w_alpha.value + max_tilt + 1.0
+            self.log(f"tilt survey: library {p['material'].name} {p['zone']} up to {radius:.1f} mrad (one structure)")
+            lib = ms.build_library(p["material"], p["zone"], p["energy_eV"], radius_mrad=radius, step_mrad=0.75,
+                                   g_max_inv_A=min(p["g_max_inv_A"], 1.0), max_thickness_nm=p["max_thickness_nm"],
+                                   u_pm=(0.0,), w_pm=(0.0,), sampling=p["sampling"], absorption=p["absorption"],
+                                   device=p["device"], progress=lambda f: self.job.progress(0.6 * f, "survey library"),
+                                   stop=self.job.stopped, log=None)
+            model = fm.DetectorModel({p["material"].name: lib}, self.cal)
+            opt = fm.FitOptions(refine_lattice=False, gain=self.w_gain.value, seed_uw=(0.0,))
+            fit = fm.PatternFitter(model, opt)
+            # patterns of the specimen: not vacuum (most counts) and not the scan border
+            counts = np.array([float(f.sum()) for f in self.coarse_frames])
+            pos = np.array(self.coarse_pos, float)
+            sy, sx = self.ds.scan_shape
+            ok = (counts < 1.15 * np.median(counts)) & (pos[:, 0] > 0.05 * sy) & (pos[:, 0] < 0.95 * sy) & \
+                 (pos[:, 1] > 0.05 * sx) & (pos[:, 1] < 0.95 * sx)
+            cand = np.nonzero(ok)[0] if ok.sum() >= 4 else np.arange(len(counts))
+            k = cand[np.linspace(0, len(cand) - 1, min(n_patterns, len(cand))).astype(int)]
+            tilts, costs = [], []
+            for j, i in enumerate(k):
+                f = self.coarse_frames[i]
+                m = self.cal.measure(f)
+                red = fm.reduce_frame(f, m["c"], m["G"], model, self.w_gain.value)
+                q, cost, _ = fit.fit(red, global_search=True, n_local=2)
+                if q[0] > 2.0:                       # crystal (not vacuum / amorphous)
+                    tilts.append(q[1:3])
+                    costs.append(cost / max(len(red.y) - len(q), 1))
+                self.job.progress(0.6 + 0.4 * (j + 1) / len(k), f"survey fit {j + 1}/{len(k)}")
+            if not tilts:
+                raise ValueError("no crystalline patterns in the coarse sample")
+            tilts = np.array(tilts)
+            mag = np.hypot(*tilts.T)
+            t90 = float(np.percentile(mag, 90))
+            need = min(max_tilt, np.ceil((t90 + 1.0) * 2) / 2)
+            self.w_b_tilt.value = need
+            self.log(f"tilt survey ({len(tilts)} patterns): median tilt ({np.median(tilts[:, 0]):.1f}, "
+                     f"{np.median(tilts[:, 1]):.1f}) mrad, 90 % of |tilt| below {t90:.1f} mrad (reduced chi2 "
+                     f"{np.median(costs):.1f}) -> max. tilt set to {need:.1f} mrad (library radius "
+                     f"{self.w_alpha.value + need + 1:.1f} mrad)" +
+                     (" — at the survey limit, the tilt may be larger" if t90 > max_tilt - 0.5 else ""))
+        self.job.run(work)
+
+    def _check_tilt_limit(self, tilts):
+        """Warn when fitted tilts reach the range of the libraries (the fits are then unreliable)."""
+        if self.model is None or tilts is None:
+            return
+        lim = self.model.limits()["tilt"]
+        t = np.asarray(tilts, float).reshape(-1, 2)
+        t = t[np.isfinite(t).all(1)]
+        if not len(t):
+            return
+        at = np.mean(np.max(np.abs(t), 1) > lim - 0.3)
+        if at > 0.02:
+            self.log(f"⚠ {100 * at:.0f} % of the fitted tilts are at the limit of the libraries (±{lim:.1f} mrad): "
+                     f"the crystal is tilted more than the libraries cover — run 'survey crystal tilt' and build "
+                     f"libraries with a larger max. tilt")
+
     def _lib_build(self):
         p = self._lib_params()
         name = (f"lib_{p['material'].name}_{p['zone'].strip('[]')}_{p['energy_eV'] / 1e3:.0f}kV_"
@@ -1337,10 +1496,15 @@ class App:
         self.job.run(work)
 
     def _options(self):
-        cal = self.cal
-        lim_t = None
+        tr = None
+        txt = self.w_trange.value.replace(";", ",").strip()
+        if txt:
+            v = [float(x) for x in txt.split(",") if x.strip()]
+            if len(v) != 2:
+                raise ValueError("thickness range: two numbers 'min, max' (nm)")
+            tr = (v[0], v[1])
         return fm.FitOptions(mixture=self.w_mix.value and len(self.libs) > 1, gain=self.w_gain.value,
-                             refine_lattice=self.w_refl.value, t_grid_step_nm=self.w_tstep.value)
+                             refine_lattice=self.w_refl.value, t_grid_step_nm=self.w_tstep.value, t_range=tr)
 
     def _make_model(self):
         if not self.libs:
@@ -1390,6 +1554,7 @@ class App:
             self.w_fit_img.value = plots.compare(dat.reshape(f.shape), img.reshape(f.shape),
                                                  title=f"pattern ({iy}, {ix}), disc pixels")
             self.log("test fit: " + txt)
+            self._check_tilt_limit(p[1:3])
         self.job.run(work)
 
     def _refine_aperture(self):
@@ -1418,7 +1583,7 @@ class App:
             self.model = None
             self.log(f"disc radius {r:.2f} px, edge width {e:.2f} px (model); cost per pixel vs radius: " +
                      ", ".join(f"{a:.2f}: {b:.3f}" for a, b in rc))
-            self.w_cal_info.value = "<small>" + self.cal.summary() + "</small>"
+            self._show_cal_info()
         self.job.run(work)
 
     def _refine_distortion(self):
@@ -1471,6 +1636,8 @@ class App:
             seeds = fm.seed_grid(mf.shape, self.w_seeds.value)
             self.result = mf.run(seeds, refine_passes=self.w_passes.value)
             self.result.info.update(roi=roi, scan_bin=self.w_sbin.value)
+            P = self.result.params
+            self._check_tilt_limit(P[..., 1:3])
             if self.descan is not None:
                 self._update_deflection()
             self._compute_strain()
