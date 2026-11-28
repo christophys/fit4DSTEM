@@ -12,7 +12,7 @@ The tool is a widget app with four tabs. It runs in **Jupyter**, as a **Voilà**
 | tab | what it does |
 |---|---|
 | **1 Load** | Opens 4D-STEM data lazily: HDF5 (any layout), NeXus/**NXem**, **Nion Swift** (`.h5`, `.ndata`), `.npy`, and other formats via RosettaSciIO. Files in a **NOMAD** upload (production, test or any Oasis) are read with **HTTP range requests**, so only the frames that are needed are transferred from data sets of tens of GB. Also opens a **vacuum reference scan** (smaller frames allowed). |
-| **2 Calibrate** | Works on a **coarse sample** of patterns that covers the whole scan. It finds the disc radius and edge, the lattice of the discs and the **polynomial distortions** (orders 2…N, e.g. from the energy filter, vanishing at the centre). It fits the **incoherent background** from the pixels between the discs (smoothing chosen by cross-validation) and assigns the crystal zone. It builds the **beam-position map**: interpolated from the coarse sample, then refined by a full pass over all patterns. From the **vacuum reference** it gets the descan and hence the **beam deflection** (projected field). |
+| **2 Calibrate** | Works on a **coarse sample** of patterns that covers the whole scan. It finds the disc radius and edge, the lattice of the discs and the **polynomial distortions** (orders 2…N, e.g. from the energy filter, vanishing at the centre). It also finds **weak discs at half-cell positions** (a centred pattern such as perovskite ⟨100⟩, where the odd reflections are weak). It fits the **incoherent background** from the gaps between the discs, with the smoothing chosen by cross-validation on whole left-out gaps. It assigns the crystal zone and checks the angular scale against the convergence angle and the disc radius of the vacuum reference. If another zone axis fits better, it says so. It builds the **beam-position map**: interpolated from the coarse sample, then refined by a full pass over all patterns. From the **vacuum reference** it gets the descan and hence the **beam deflection** (projected field). |
 | **3 Fit maps** | Fits thickness, tilt, Ti displacement (u in-plane, w along growth) and SrTiO₃ fraction for every pattern. Neighbouring patterns are used as starting points, and refinement passes escape local minima. A **model-based lattice refinement** gives strain and beam position. Maps can be **smoothed** (Gaussian, optionally **layer-aware** so that the sharp interfaces stay sharp). The tab also gives **strain** relative to the mean BaTiO₃ lattice, the **polarization** (Born effective charges), the **field**, and a **depth-resolved** (slab) Ti displacement. Rocking-curve libraries are built here. |
 | **4 Export** | **NXem** (NeXus) file of all maps, validated with `pynxtools`. **NOMAD ELN** entry based on `MappingMeasurement` of [nomad-measurements](https://github.com/FAIRmat-NFDI/nomad-measurements). **Workflow** archive (`workflow2`: data + reference + libraries → load → calibrate → fit → export → NXem + ELN), with a **preview of the workflow graph**. Upload to NOMAD. |
 
@@ -99,6 +99,23 @@ On a NOMAD Oasis, set `FIT4DSTEM_LIBRARIES` to a persistent folder to share libr
   on-the-fly multislice. The sensitivity comes from dynamical scattering. The correlations between the slabs show
   what is actually determined.
 
+## Experience with experimental data (Nion, 60 kV, α = 5 mrad)
+
+Lessons from (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice cross-sections (Dectris ELA, 180² pixels, 267² scan):
+
+* **Check the zone axis.** A square disc lattice with weak discs in the cell centres is ⟨100⟩, not ⟨110⟩. The app
+  warns when the lattice only matches another zone at the scale expected from α and the disc radius. The libraries
+  must be built for the right zone.
+* **Survey the crystal tilt before building libraries.** A bent FIB lamella can be tilted by 5–7 mrad. A library
+  built for small tilts (α + 2 mrad) pushes every fit to the tilt limit or into wrong minima. Use *survey crystal
+  tilt* (tab 3, ~2 min). The app also warns when fitted tilts reach the library limit. The global search covers the
+  whole tilt range of the library.
+* **Thick specimens are only partly described.** At 35–50 nm (EELS t/λ ≈ 1), thermal diffuse scattering puts strong
+  Kikuchi lines into the discs that the elastic model lacks. The reduced χ² then stays well above 1 (7–17 here).
+  The fit gives a smaller *crystalline* thickness (about 20 nm) than EELS (possibly amorphous FIB surface layers).
+  Tilt and thickness are reproducible between neighbouring patterns. The Ti displacements are **not** reliable
+  under these conditions. An optional thickness range (tab 3) can encode an EELS prior.
+
 ## Validation (synthetic data, `examples/run_synthetic.py`)
 
 The test data set is a [100] cross-section of a (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice with a vortex-like
@@ -133,7 +150,9 @@ From the CBED information study that led to this tool:
 * **Dose:** sum patterns of homogeneous regions to about 10⁶ electrons.
 
 Libraries for the [110] zone (g ≤ 1.2 Å⁻¹, directions to 7 mrad, 7 × 7 displacements, up to 50 nm) take
-about 30 min per material on a laptop and need about 0.5 GB.
+about 30 min per material on a laptop and need about 0.5 GB. A ⟨100⟩ library to 14 mrad (tilts up to ~9 mrad,
+0.75 mrad steps) takes about 60 min and 1.4 GB in memory per material. Fits interpolate only the part of the
+direction grid that a pattern needs, so wide libraries are not slower to fit.
 
 ## Limitations
 
