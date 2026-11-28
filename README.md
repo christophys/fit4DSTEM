@@ -116,6 +116,32 @@ Lessons from (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice cross-sections (Dectris
   Tilt and thickness are reproducible between neighbouring patterns. The Ti displacements are **not** reliable
   under these conditions. An optional thickness range (tab 3) can encode an EELS prior.
 
+## Layers: fit per line first (tab 3, "layers")
+
+In a superlattice cross-section, all patterns on a line parallel to the layers share their position in the layer
+stack. Summing them gives about 10⁸ counts per line without mixing the layers (unlike square binning).
+
+1. **Layer angle**: from the strongest periodicity of the virtual image, refined by maximizing the contrast of the
+   profile across the lines. It need not be a scan axis and can be edited. **Segments** cut every line along the
+   layers, e.g. for a bent lamella.
+2. **Fit thickness and tilt per line** with the Ti displacement fixed at 0. One-structure libraries are enough,
+   so they can cover a wide range (e.g. to 100 nm and 20 mrad in minutes). Neighbouring lines seed each other,
+   with a global search every 8 lines. An optional **smoothing** pass re-fits each line with a penalty towards
+   the running median of its neighbours.
+3. **Library around the line results**: the builder takes the median tilt as the centre of its direction grid
+   (`k_centre_mrad`), the spread of the tilts as its range and the thickness range of the lines. Such a library
+   is much smaller than one centred on the zone axis.
+4. **Fit all patterns of the lines** with the Ti displacement. Every pattern starts from the result of its line
+   and from its fitted neighbours. The data are streamed in row blocks, so whole scans fit in memory. This takes
+   about 0.5 s per pattern on two cores with a local library.
+
+**Disc feature size** is an additional figure of merit. It is √(V/D), with V the variance of the pixels about
+their disc mean and D the mean squared difference of adjacent pixels. Both are corrected for Poisson noise, so
+the measure is unbiased for single patterns. Thin crystals give slowly varying discs (large values), thick
+crystals fine detail. The cost is multiplied by 1 + w·ln²(L_model/L_data) (option *feature-size weight*, default
+10). **Compare data and model** shows any pattern of the map or any line sum next to its fitted model, with the
+residual, χ² and both feature sizes.
+
 ## Validation (synthetic data, `examples/run_synthetic.py`)
 
 The test data set is a [100] cross-section of a (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice with a vortex-like

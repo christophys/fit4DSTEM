@@ -133,3 +133,51 @@ def profile(x, ys, labels, xlabel="", ylabel="", title="", errors=None):
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
     return png(fig)
+
+
+def line_profiles(s_nm, params, names, chi2=None, feature=None, seg=None, title=""):
+    """Fitted parameters of the line sums across the layers (one curve per segment along the lines)."""
+    params = np.asarray(params, float)
+    s_nm = np.asarray(s_nm, float)
+    seg = np.zeros(len(s_nm), int) if seg is None else np.asarray(seg, int)
+    panels = [(i, n) for i, n in enumerate(names) if np.isfinite(params[:, i]).any() and
+              np.nanstd(params[:, i]) > 1e-6]                    # fixed parameters are not shown
+    extra = (1 if chi2 is not None else 0) + (1 if feature is not None else 0)
+    fig, axs = plt.subplots(len(panels) + extra, 1, figsize=(9, 1.6 * (len(panels) + extra) + 0.6), sharex=True,
+                            squeeze=False)
+    axs = axs[:, 0]
+    for k in np.unique(seg):
+        m = seg == k
+        o = np.argsort(s_nm[m])
+        for ax, (i, n) in zip(axs, panels):
+            ax.plot(s_nm[m][o], params[m, i][o], ".-", ms=3, lw=0.8, label=f"segment {k + 1}")
+            ax.set_ylabel(n.replace("_", " "), fontsize=8)
+        j = len(panels)
+        if chi2 is not None:
+            axs[j].plot(s_nm[m][o], np.asarray(chi2)[m][o], ".-", ms=3, lw=0.8)
+            axs[j].set_ylabel("reduced χ²", fontsize=8)
+            j += 1
+        if feature is not None:
+            d, mo = feature
+            axs[j].plot(s_nm[m][o], np.asarray(d)[m][o], ".-", ms=3, lw=0.8, color="k", label="data")
+            axs[j].plot(s_nm[m][o], np.asarray(mo)[m][o], ".-", ms=3, lw=0.8, color="tab:red", label="model")
+            axs[j].set_ylabel("feature size (px)", fontsize=8)
+    if feature is not None:
+        axs[-1].legend(fontsize=7, loc="upper right")
+    if len(np.unique(seg)) > 1:
+        axs[0].legend(fontsize=7, ncol=4, loc="upper right")
+    for ax in axs:
+        ax.tick_params(labelsize=7)
+        ax.grid(alpha=0.3)
+    axs[-1].set_xlabel("position across the layers (nm)", fontsize=8)
+    fig.suptitle(title, fontsize=9)
+    fig.tight_layout()
+    return png(fig)
+
+
+def compare_detail(data, model, centre, half=40, title=""):
+    """Data / model / residual of the central part of a pattern (crop of +-half pixels around the beam)."""
+    cy, cx = int(round(centre[0])), int(round(centre[1]))
+    ny, nx = data.shape
+    sl = (slice(max(0, cy - half), min(ny, cy + half + 1)), slice(max(0, cx - half), min(nx, cx + half + 1)))
+    return compare(np.asarray(data)[sl], np.asarray(model)[sl], title=title)

@@ -70,6 +70,8 @@ class DetectorModel:
         for nm in self.names[1:]:
             if self.libs[nm].meta.get("zone") != lib0.meta.get("zone"):
                 raise ValueError("the libraries must be computed for the same zone axis")
+            if not (np.allclose(self.libs[nm].k, lib0.k) and np.allclose(self.libs[nm].k0, lib0.k0)):
+                raise ValueError("the libraries must share the direction grid (radius, step, tilt centre)")
             other = set(map(tuple, self.libs[nm].hk))
             common = [h for h in common if h in other]
         self.sel = {}
@@ -176,10 +178,12 @@ class DetectorModel:
     def window(self, geo, tilt, margin=1.5):
         """Index range (i0, i1, j0, j1) of the direction grid needed for the pixels of geo at the given tilt
         (+- margin mrad).  All libraries share the direction grid of the first one."""
-        k = self.libs[self.names[0]].k
+        lib0 = self.libs[self.names[0]]
+        k = lib0.k
         dk = k[1] - k[0]
-        lo_x, hi_x = geo.kx.min() - tilt[0] - margin, geo.kx.max() - tilt[0] + margin
-        lo_y, hi_y = geo.ky.min() - tilt[1] - margin, geo.ky.max() - tilt[1] + margin
+        tx, ty = tilt[0] + lib0.k0[0], tilt[1] + lib0.k0[1]        # relative to the centre of the grid
+        lo_x, hi_x = geo.kx.min() - tx - margin, geo.kx.max() - tx + margin
+        lo_y, hi_y = geo.ky.min() - ty - margin, geo.ky.max() - ty + margin
         n = len(k)
 
         def rng(lo, hi):
@@ -213,7 +217,8 @@ class DetectorModel:
         tmax = min(l.thickness_nm[-1] for l in self.libs.values())
         tmin = max(l.thickness_nm[0] for l in self.libs.values())
         tilt_max = max(0.0, lib.k[-1] - self.cal.radius_px * (self.cal.mrad_per_px or 0) - 0.5)
-        return dict(t=(tmin, tmax), u=(lib.u[0], lib.u[-1]), w=(lib.w[0], lib.w[-1]), tilt=tilt_max)
+        return dict(t=(tmin, tmax), u=(lib.u[0], lib.u[-1]), w=(lib.w[0], lib.w[-1]), tilt=tilt_max,
+                    tilt_centre=tuple(float(v) for v in lib.k0))
 
 
 # ====================================================================== reduced data ==
@@ -236,6 +241,66 @@ def reduce_frame(frame, c, G, model: DetectorModel, gain=1.0):
     y = frame.ravel()[geo.pix] / gain
     return Reduced(y.astype(np.float32), (B.ravel()[geo.pix] / gain).astype(np.float32), geo, float(frame.sum() / gain),
                    np.asarray(c, float), np.asarray(G, float))
+
+
+# ====================================================================== feature size ==
+
+
+def feature_pairs(red, model, ap_min=0.95):
+    """Pairs of horizontally / vertically adjacent pixels inside the same disc (aperture weight >= ap_min) and the
+    disc index of every inner pixel, cached on the reduced pattern: (i, j, inner, disc)."""
+    cache = getattr(red, "_pairs", None)
+    if cache is not None:
+        return cache
+    geo = red.geo
+    nx = model.cal.det_shape[1]
+    inner = np.nonzero(geo.ap >= ap_min)[0]
+    pos = {int(p): k for k, p in zip(inner, geo.pix[inner])}
+    ii, jj = [], []
+    for k in inner:
+        p = int(geo.pix[k])
+        for q in (p + 1, p + nx):
+            if q % nx == 0 and q == p + 1:
+                continue
+            m = pos.get(q)
+            if m is not None and geo.gi[m] == geo.gi[k]:
+                ii.append(k)
+                jj.append(m)
+    red._pairs = (np.array(ii, int), np.array(jj, int), inner, geo.gi[inner])
+    return red._pairs
+
+
+def feature_size(I, pairs, counts=False):
+    """Characteristic length (px) of the intensity variations inside the discs: sqrt(V / D) with V the mean
+    variance of the pixels about their disc mean and D the mean squared difference of adjacent pixels.  Thin
+    crystals give slowly varying discs (large values), thick ones fine detail (small values).  With
+    ``counts=True`` the Poisson noise of measured counts is subtracted from V and D (unbiased)."""
+    i, j, inner, disc = pairs
+    if len(i) < 20:
+        return np.nan
+    I = np.asarray(I, float)
+    d = I[i] - I[j]
+    D = np.sum(d * d)
+    v = I[inner]
+    ids, inv = np.unique(disc, return_inverse=True)
+    n = np.bincount(inv).astype(float)
+    mean = np.bincount(inv, weights=v) / n
+    V = np.sum((v - mean[inv]) ** 2)
+    if counts:
+        D -= np.sum(I[i] + I[j])
+        V -= np.sum(v * (1.0 - 1.0 / n[inv]))
+    D /= len(i)
+    V /= len(inner)
+    if D <= 0 or V <= 0:
+        return np.nan
+    return float(np.sqrt(V / D))
+
+
+def data_feature_size(red, model):
+    v = getattr(red, "_Ld", None)
+    if v is None:
+        v = red._Ld = feature_size(red.y, feature_pairs(red, model), counts=True)
+    return v
 
 
 # ====================================================================== single fit ==
@@ -281,6 +346,9 @@ class FitOptions:
     refine_lattice: bool = True    # model-based refinement of beam position and disc lattice (strain, field)
     t_range: tuple = None          # (min, max) thickness in nm (default: the range of the libraries)
     window_margin_mrad: float = 1.5  # local fits interpolate the rocking curves only where the pattern needs them
+    fixed_uw: tuple = None         # (u, w) pm: the Ti displacement is not fitted (e.g. tilt + thickness first)
+    feature_weight: float = 0.0    # weight of the disc feature-size figure of merit (0: not used)
+    prior_weight: float = 0.0      # weight of a reference set on the pattern (red._prior), e.g. neighbour smoothness
 
 
 class PatternFitter:
@@ -317,19 +385,58 @@ class PatternFitter:
         s, b, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
         return M, s, b
 
+    def _fs_factor(self, red, M):
+        """sqrt(1 + weight * ln(L_model / L_data)^2): the feature size of the discs (see :func:`feature_size`) as an
+        additional figure of merit; the residuals are scaled by this factor."""
+        if not self.opt.feature_weight:
+            return 1.0
+        Ld = data_feature_size(red, self.model)
+        if not np.isfinite(Ld):
+            return 1.0
+        Lm = feature_size(M, feature_pairs(red, self.model))
+        if not np.isfinite(Lm) or Lm <= 0:
+            return 1.0
+        return float(np.sqrt(1.0 + self.opt.feature_weight * np.log(Lm / Ld) ** 2))
+
+    def _prior_factor(self, red, p):
+        """sqrt(1 + prior_weight * sum(((p - p_ref) / sigma)^2)) for a reference set on the reduced pattern
+        (``red._prior = (p_ref, sigma)``, e.g. the smoothed profile of the neighbouring line sums); sigma = inf
+        for parameters without reference."""
+        pr = getattr(red, "_prior", None)
+        if pr is None or not self.opt.prior_weight:
+            return 1.0
+        ref, sig = pr
+        n = min(len(ref), len(p))
+        z = (np.asarray(p[:n], float) - np.asarray(ref[:n], float)) / np.asarray(sig[:n], float)
+        z = z[np.isfinite(z)]
+        return float(np.sqrt(1.0 + self.opt.prior_weight * float(z @ z)))
+
     def cost(self, red, p):
         M, _, _ = self.predict(red, p)
-        r = _anscombe(red.y) - _anscombe(M)
+        r = (_anscombe(red.y) - _anscombe(M)) * (self._fs_factor(red, M) * self._prior_factor(red, p))
         return float(r @ r)
 
     def residuals(self, red, p, curves=None):
         M, _, _ = self.predict(red, p, curves)
-        return _anscombe(red.y) - _anscombe(M)
+        return (_anscombe(red.y) - _anscombe(M)) * (self._fs_factor(red, M) * self._prior_factor(red, p))
+
+    def chi2(self, red, p):
+        """Reduced chi^2 (Anscombe residuals, without the feature-size factor) and the feature sizes (data,
+        model) in pixels."""
+        M, _, _ = self.predict(red, p)
+        r = _anscombe(red.y) - _anscombe(M)
+        pairs = feature_pairs(red, self.model)
+        return (float(r @ r) / max(len(r) - self.nparam, 1), data_feature_size(red, self.model),
+                feature_size(M, pairs))
 
     def _bounds(self):
         L = self.lim
-        lo = [L["t"][0], -L["tilt"], -L["tilt"], L["u"][0], L["w"][0]]
-        hi = [L["t"][1], L["tilt"], L["tilt"], L["u"][1], L["w"][1]]
+        cx, cy = L.get("tilt_centre", (0.0, 0.0))
+        lo = [L["t"][0], cx - L["tilt"], cy - L["tilt"], L["u"][0], L["w"][0]]
+        hi = [L["t"][1], cx + L["tilt"], cy + L["tilt"], L["u"][1], L["w"][1]]
+        if self.opt.fixed_uw is not None:
+            for i, v in ((3, self.opt.fixed_uw[0]), (4, self.opt.fixed_uw[1])):
+                lo[i], hi[i] = v - 1e-6, v + 1e-6
         if self.nparam == 6:
             lo.append(0.0)
             hi.append(1.0)
@@ -383,12 +490,19 @@ class PatternFitter:
         except Exception:  # noqa: BLE001
             return p0, self.cost(red, p0), None
         J = r.jac
+        x = r.x.copy()
+        free = np.ones(self.nparam, bool)
+        if self.opt.fixed_uw is not None:                  # exactly the fixed values (not the bound width)
+            x[3], x[4] = self.opt.fixed_uw
+            free[3:5] = False
         try:
-            cov = np.linalg.pinv(J.T @ J) * max(1.0, 2 * r.cost / max(len(r.fun) - self.nparam, 1))
-            sig = np.sqrt(np.clip(np.diag(cov), 0, None))
+            Jf = J[:, free]
+            cov = np.linalg.pinv(Jf.T @ Jf) * max(1.0, 2 * r.cost / max(len(r.fun) - free.sum(), 1))
+            sig = np.zeros(self.nparam)
+            sig[free] = np.sqrt(np.clip(np.diag(cov), 0, None))
         except Exception:  # noqa: BLE001
             sig = None
-        return r.x, float(2 * r.cost), sig
+        return x, float(2 * r.cost), sig
 
     def _grid_cost(self, red, y_a, t, u, w, tilts, fr):
         cv = self.model.curves(t, u, w)
@@ -398,7 +512,8 @@ class PatternFitter:
                 I = self.model.render(cv, red.geo, (tx, ty), f)
                 _, _, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
                 r = y_a - _anscombe(M)
-                out.append((float(r @ r), [t, tx, ty, u, w] + ([] if f is None else [f])))
+                q = [t, tx, ty, u, w] + ([] if f is None else [f])
+                out.append((float(r @ r) * (self._fs_factor(red, M) * self._prior_factor(red, q)) ** 2, q))
         return out
 
     def global_search(self, red, n_best=3, tilt_guess=None):
@@ -413,17 +528,22 @@ class PatternFitter:
         fr = [None] if self.nparam == 5 else [0.0, 1.0]
         y_a = _anscombe(red.y)
         tmax = float(L["tilt"])
+        cx, cy = L.get("tilt_centre", (0.0, 0.0))
         step = self.opt.seed_tilt_step
+
+        def clipt(a, b):
+            return (float(np.clip(a, cx - tmax, cx + tmax)), float(np.clip(b, cy - tmax, cy + tmax)))
         if tilt_guess is None:
             ax = np.arange(-np.floor(tmax / step) * step, tmax + 1e-9, step)
-            tilts = [(a, b) for a in ax for b in ax if np.hypot(a, b) <= tmax + 1e-9]
+            tilts = [(cx + a, cy + b) for a in ax for b in ax if np.hypot(a, b) <= tmax + 1e-9]
         else:
-            tilts = [(np.clip(tilt_guess[0] + a, -tmax, tmax), np.clip(tilt_guess[1] + b, -tmax, tmax))
+            tilts = [clipt(tilt_guess[0] + a, tilt_guess[1] + b)
                      for a in step * np.arange(-2, 3) for b in step * np.arange(-2, 3)]
         dt = self.opt.t_grid_step_nm
         ts = np.arange(L["t"][0], L["t"][1] + 1e-9, 3 * dt)
-        u0 = float(np.clip(0.0, L["u"][0], L["u"][1]))
-        w0 = float(np.clip(0.0, L["w"][0], L["w"][1]))
+        uw0 = self.opt.fixed_uw if self.opt.fixed_uw is not None else (0.0, 0.0)
+        u0 = float(np.clip(uw0[0], L["u"][0], L["u"][1]))
+        w0 = float(np.clip(uw0[1], L["w"][0], L["w"][1]))
         res = []
         for t in ts:
             res += self._grid_cost(red, y_a, t, u0, w0, tilts, fr)
@@ -437,8 +557,7 @@ class PatternFitter:
                 continue
             seen.append(key)
             t0, tx0, ty0 = p[0], p[1], p[2]
-            tl = [(np.clip(tx0 + a, -tmax, tmax), np.clip(ty0 + b, -tmax, tmax))
-                  for a in (-step / 2, 0, step / 2) for b in (-step / 2, 0, step / 2)]
+            tl = [clipt(tx0 + a, ty0 + b) for a in (-step / 2, 0, step / 2) for b in (-step / 2, 0, step / 2)]
             for t in np.arange(max(L["t"][0], t0 - 2 * dt), min(L["t"][1], t0 + 2 * dt) + 1e-9, dt):
                 stage2 += self._grid_cost(red, y_a, t, u0, w0, tl, fr)
             if len(seen) >= 3:
@@ -446,7 +565,7 @@ class PatternFitter:
         stage2.sort(key=lambda a: a[0])
         # 3. displacement seeds at the best (t, tilt)
         out = []
-        for _c, p in stage2[:2]:
+        for _c, p in (stage2[:2] if self.opt.fixed_uw is None else []):
             for u in self.opt.seed_uw:
                 for w in self.opt.seed_uw:
                     uu = float(np.clip(u, L["u"][0], L["u"][1]))
@@ -486,6 +605,7 @@ class PatternFitter:
             sig = None
         c1, G1 = c0 + r.x[:2], G0 + r.x[2:].reshape(2, 2)
         red.geo = self.model.geometry(c1, G1, pix=pix)
+        red._pairs = red._Ld = None                       # inner pixels may change with the geometry
         return c1, G1, sig
 
     def fit(self, red, starts=None, global_search=False, n_local=2):
@@ -556,6 +676,7 @@ class MapFitter:
         self.log = log or (lambda m: None)
         self.stop = stop or (lambda: False)
         self.reduced = {}
+        self.prior = None              # callable (iy, ix) -> list of start parameter vectors
         self.n_threads = max(1, int(n_threads))
         n = self.fitter.nparam
         Y, X = self.shape
@@ -654,6 +775,13 @@ class MapFitter:
                 a, b = iy + dy, ix + dx
                 if 0 <= a < Y and 0 <= b < X and R.done[a, b]:
                     out.append(R.params[a, b].copy())
+        # prior starts (e.g. the fit of the line sum this pattern belongs to)
+        if self.prior is not None:
+            for q in self.prior(iy, ix) or []:
+                q = np.asarray(q, float)
+                if len(q) < self.fitter.nparam:
+                    q = np.append(q, [0.5] * (self.fitter.nparam - len(q)))
+                out.append(q[:self.fitter.nparam])
         # nearest seed as a fall-back
         if getattr(self, "seeds", None):
             d = [abs(a - iy) + abs(b - ix) for a, b in self.seeds]
@@ -774,7 +902,10 @@ class MapFitter:
     def run(self, seed_positions, refine_passes=2):
         if not self.reduced:
             self.load()
-        self.fit_seeds(seed_positions)
+        if seed_positions:
+            self.fit_seeds(seed_positions)
+        else:
+            self.seeds = []
         self.first_pass()
         if refine_passes:
             self.refine_pass(refine_passes)

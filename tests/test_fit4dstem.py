@@ -158,3 +158,54 @@ def test_nion_convert_npy_and_zip(tmp_path):
             d = h["entry1/measurement/event1/image1/image_4d/real"]
             assert d.dtype == np.uint16
             assert np.array_equal(d[()], data)
+
+
+def test_library_tilt_centre():
+    mat = cr.MATERIALS["SrTiO3"]
+    kw = dict(zone="[100]", energy_eV=60e3, step_mrad=0.5, g_max_inv_A=0.5, max_thickness_nm=6, u_pm=(0,), w_pm=(0,),
+              sampling=0.15, log=None)
+    a = ms.build_library(mat, radius_mrad=4.0, **kw)
+    b = ms.build_library(mat, radius_mrad=2.0, k_centre_mrad=(1.5, -1.0), min_thickness_nm=3.0, **kw)
+    assert b.thickness_nm[0] >= 2.5 and np.allclose(b.k0, (1.5, -1.0))
+    n = b.cells[2]
+    ca = a.curves(n, 0, 0)
+    cb = b.curves(n, 0, 0)
+    gi = np.arange(len(a.hk))
+    kx, ky = np.full(len(gi), 1.2), np.full(len(gi), -0.6)          # absolute directions (mrad)
+    assert np.allclose(a.sample(ca, gi, kx, ky), b.sample(cb, gi, kx, ky), rtol=2e-3, atol=1e-6)
+
+
+def test_line_sums_and_pattern_fits(libs, tmp_path):
+    from fit4dstem import layers as ly
+    shape = (6, 5)
+    T = syn.truth_fields(shape, t_range_nm=(10.0, 10.0), amp_pm=12.0, tilt_amp_mrad=0.0)
+    S = syn.make_dataset(libs, scan_shape=shape, det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0, dose=4e5,
+                         descan_px=(0.0, 0.0), descan_quad_px=0.0, field_mrad=0.0, truth=T)
+    d = S["data"]
+    np.save(tmp_path / "s.npy", d)
+    ds = fio.open_dataset(str(tmp_path / "s.npy"))
+    pos = fio.coarse_positions(shape, 3)
+    fr = np.array([d[p] for p in pos])
+    cal = calm.initial_calibration(fr)
+    calm.coarse_calibration(fr, pos, cal, distortion_order=3)
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry = best["B"]
+    cal.mrad_per_px = cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    calm.apply_interpolated(cal, shape)
+    g = ly.line_groups(shape, 0.0, 1.0, 1, min_patterns=1)
+    assert g.count == shape[0]
+    la = ly.average_patterns(ds, g, cal)
+    model = fm.DetectorModel(libs, cal)
+    fit = fm.PatternFitter(model, fm.FitOptions(mixture=True, t_grid_step_nm=1.0, fixed_uw=(0.0, 0.0),
+                                                feature_weight=10.0, refine_lattice=False))
+    res, reds = ly.fit_lines(la, fit)
+    assert np.all(np.abs(res.params[:, 0] - 10.0) < 1.0), res.params[:, 0]
+    assert np.all(res.params[:, 3:5] == 0)
+    assert np.all(np.isfinite(res.feature_data)) and np.all(np.abs(np.log(res.feature_model / res.feature_data)) < 0.3)
+    fit2 = fm.PatternFitter(model, fm.FitOptions(mixture=True, seed_uw=(-10, 0, 10), refine_lattice=False))
+    R = ly.fit_patterns_streaming(ds, cal, fit2, ly.line_prior(g, res), block=3)
+    assert R.done.all()
+    err_u = np.abs(R.params[..., 3] - T["u_pm"])
+    assert np.median(err_u) < 3.0, err_u
