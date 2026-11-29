@@ -388,6 +388,35 @@ def fit_bins(reds, fitter, starts, maps, kinds, alphas, reference=None, prior_we
     return P, chi, hist
 
 
+def sign_check(reds, fitter, P, chi, prior_weight=0.2, stop=None):
+    """Re-fit every pattern from (-u, w), (u, -w) and (-u, -w) with equal weights and its prior (red._prior) and
+    keep the lowest cost: the sign of the displacement changes chi2 by only ~1 % in thick BaTiO3, and the strongly
+    weighted first stages can settle on either sign.  Updates P, chi in place; returns the flipped mask."""
+    old = fitter.opt.prior_weight
+    fitter.opt.prior_weight = prior_weight
+    flipped = np.zeros(len(reds), bool)
+    try:
+        for k, red in enumerate(reds):
+            if not np.isfinite(P[k]).all():
+                continue
+            fm_ = __import__("fit4dstem.fitting", fromlist=["x"])
+            fm_.set_weights(red, None)
+            best_p, best_c, _ = fitter.local_fit(red, P[k])
+            for su, sw in ((-1, 1), (1, -1), (-1, -1)):
+                q = P[k].copy()
+                q[3], q[4] = su * q[3], sw * q[4]
+                p, c, _ = fitter.local_fit(red, q)
+                if c < best_c * 0.999 and (np.sign(p[3]) != np.sign(P[k, 3]) or np.sign(p[4]) != np.sign(P[k, 4])):
+                    best_p, best_c, flipped[k] = p, c, True
+            P[k] = best_p
+            chi[k] = fitter.chi2(red, best_p)[0]
+            if stop and stop():
+                raise InterruptedError("stopped")
+    finally:
+        fitter.opt.prior_weight = old
+    return flipped
+
+
 def binned_pipeline(ds, cal, fitter, groups, maps_tt, start_of, reference_of, material=None, zone="[100]",
                     energy_eV=60e3, maps_uw=None, alphas_tt=(9.0, 3.0, 1.0, 0.0), alphas_uw=(30.0, 3.0, 0.0),
                     alphas_single=(3.0, 0.0), t_ladder=(-20, -12, -6, 6, 12, 20), dissolve=True, prior_weight=0.2,
@@ -469,7 +498,11 @@ def binned_pipeline(ds, cal, fitter, groups, maps_tt, start_of, reference_of, ma
         return ref, sig
     P_uw, chi_uw, hist_uw = fit_bins(reds, fitter, starts_uw, maps_uw, ("u", "w"), alphas_uw, ref_uw, prior_weight,
                                      progress, stop, log, "bins, Ti displacement")
+    flipped = sign_check(reds, fitter, P_uw, chi_uw, prior_weight, stop=stop)
+    if log:
+        log(f"sign check of (u, w): {int(flipped.sum())} of {len(flipped)} bins changed to the opposite sign")
     bins = dict(groups=groups, sums=la.sums, centre=la.centre, lattice=la.lattice, P_tt=P_tt, chi_tt=chi_tt,
+                flipped=flipped,
                 hist_tt=hist_tt, P=P_uw, chi=chi_uw, hist_uw=hist_uw, maps_uw=maps_uw)
     if not dissolve:
         return bins, None

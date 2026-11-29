@@ -178,6 +178,8 @@ the crystal tilt. `fit4dstem.monotonic` asks which pixels pin a parameter down w
   tilt (u = w = 0), then the displacement monotonicity is computed, then u, w (with thickness and tilt held
   near the bin result). Finally the bins are dissolved, and every single pattern is refined from its bin with
   priors towards it.
+* **Sign check.** In thick BaTiO3 the sign of the displacement changes χ² by only ~1 %. After the u, w stage,
+  every bin is therefore refitted from (−u, w), (u, −w) and (−u, −w), and the lowest cost is kept.
 * **Pure layers.** A square wave of the layer period is fitted to the line results, with the SrTiO3 share and
   phase free and blurred by a Gaussian for the probe (`constraints.LayerModel`), then set to 0/1. It is the
   prior for the SrTiO3 fraction f (σ_f = 0.15), so mixtures remain only at the interfaces.
