@@ -399,6 +399,12 @@ def sample_curves(curves, k_axis, gi, kx, ky, ky_axis=None):
             + (1 - tx) * ty * c[gi, x0, y0 + 1] + tx * ty * c[gi, x0 + 1, y0 + 1])
 
 
+def library_centre_for_tilt(tilt_mrad):
+    """k_centre_mrad of a library for crystal tilts around tilt_mrad (directions relative to the crystal are
+    pixel direction - tilt)."""
+    return tuple(-float(v) for v in tilt_mrad)
+
+
 def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_mrad=0.5, g_max_inv_A=1.3,
                   max_thickness_nm=50.0, u_pm=(-40, -25, -12, 0, 12, 25, 40), w_pm=(-40, -25, -12, 0, 12, 25, 40),
                   sampling=0.08, slices_per_cell=None, B=None, absorption=0.03, device="cpu", batch=None,
@@ -406,8 +412,9 @@ def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_
     """Compute a rocking-curve library (see :class:`Library`).  Returns the Library (and saves it to ``path``).
 
     radius_mrad must cover the convergence semi-angle + the largest tilt to be fitted (+ the disc edge), measured
-    from ``k_centre_mrad`` (a library around a known crystal tilt, e.g. from the fits of the line averages: much
-    smaller than one centred on the zone axis).  Only thicknesses from ``min_thickness_nm`` to ``max_thickness_nm``
+    from ``k_centre_mrad``, the centre of the incident directions relative to the zone axis.  The direction relative
+    to the crystal is (pixel direction - crystal tilt), so a library for crystal tilts around T has
+    k_centre_mrad = -T (see :func:`library_centre_for_tilt`); it is much smaller than one centred on the zone axis.  Only thicknesses from ``min_thickness_nm`` to ``max_thickness_nm``
     are stored (the multislice still starts at the entrance surface)."""
     eng = Engine(material, zone, energy_eV, sampling, slices_per_cell, B, absorption, device)
     hk, gv = cr.reflections(material, zone, g_max_inv_A)

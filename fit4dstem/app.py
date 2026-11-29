@@ -27,6 +27,7 @@ from . import eln
 from . import fitting as fm
 from . import io as fio
 from . import layers as ly
+from . import constraints as cs
 from . import multislice as ms
 from . import nxem
 from . import plots
@@ -984,7 +985,8 @@ class App:
         self.w_b_tmax = W.FloatText(value=50.0, description="max. thickness (nm)", style=_S, layout=_LS())
         self.w_b_tmin = W.FloatText(value=0.0, description="min. thickness (nm)", style=_S, layout=_LS())
         self.w_b_kc = W.Text(value="0, 0", description="tilt centre x, y (mrad)", style=_S, layout=_LS(),
-                             tooltip="directions are computed around this crystal tilt (e.g. from the line fits)")
+                             tooltip="crystal tilt around which the library is computed (e.g. from the line fits); "
+                                     "max. tilt is counted from here")
         self.w_b_uw = W.Text(value="-40, -25, -12, 0, 12, 25, 40", description="u, w grid (pm)", style=_S,
                              layout=_L())
         self.w_b_samp = W.FloatText(value=0.08, description="sampling (Å)", style=_S, layout=_LS())
@@ -1051,8 +1053,8 @@ class App:
                                       tooltip="angle of the layer lines to the scan x axis (towards y)")
         self.w_ly_find = W.Button(description="find layer angle", icon="compass", layout=W.Layout(width="180px"))
         self.w_ly_find.on_click(lambda _: self._ly_find())
-        self.w_ly_width = W.FloatText(value=1.0, description="line width (scan px)", style=_S, layout=_LS())
-        self.w_ly_seg = W.BoundedIntText(value=1, min=1, max=64, description="segments per line", style=_S,
+        self.w_ly_width = W.FloatText(value=2.0, description="line width (scan px)", style=_S, layout=_LS())
+        self.w_ly_seg = W.BoundedIntText(value=6, min=1, max=64, description="segments per line", style=_S,
                                          layout=_LS(), tooltip="cut every line into parts along the layers "
                                                                "(e.g. when the tilt changes along the line)")
         self.w_ly_avg = W.Button(description="1 average patterns per line", icon="bars",
@@ -1062,7 +1064,34 @@ class App:
                                  layout=W.Layout(width="260px"),
                                  tooltip="Ti displacement fixed at 0 (libraries with one structure are enough)")
         self.w_ly_fit.on_click(lambda _: self._ly_fit())
-        self.w_ly_smooth = W.Checkbox(value=True, description="smooth thickness + tilt across neighbouring lines",
+        # constraints between patterns
+        self.w_dl_go = W.Button(description="diffuse map / dislocations", icon="bolt", layout=W.Layout(width="240px"),
+                                tooltip="ratio of the counts between the discs to the counts inside them; local "
+                                        "outliers (after removing the profile along the layers) = dislocations")
+        self.w_dl_go.on_click(lambda _: self._dislocations())
+        self.w_dl_z = W.FloatText(value=4.0, description="threshold (robust σ)", style=_S, layout=_LS())
+        self.w_dl_win = W.BoundedIntText(value=31, min=5, max=201, description="window (scan px)", style=_S,
+                                         layout=_LS())
+        self.w_cs_ramp = W.Checkbox(value=True, description="thickness: linear ramp, thinnest at the surface",
+                                    indent=False, layout=W.Layout(width="330px"))
+        self.w_cs_surface = W.Dropdown(options=[("surface: auto (more counts = thinner)", 0),
+                                                ("surface: small s (top of the stack)", 1),
+                                                ("surface: large s (bottom)", -1)], value=0, layout=_LS())
+        self.w_cs_inc = W.FloatText(value=10.0, description="min. thickness increase (%)", style=_S, layout=_LS(),
+                                    tooltip="from the surface to the far side of the field (e.g. 40 % for EELS "
+                                            "t/lambda 0.8 -> 1.1); selects among ramp families of similar quality")
+        self.w_cs_tilt = W.Checkbox(value=True, description="tilt: cubic spline field, jumps only at dislocations",
+                                    indent=False, layout=W.Layout(width="360px"))
+        self.w_cs_knots = W.BoundedIntText(value=6, min=4, max=16, description="control points per axis", style=_S,
+                                           layout=_LS())
+        self.w_cs_w = W.FloatText(value=0.2, description="constraint weight", style=_S, layout=_LS(),
+                                  tooltip="cost x (1 + weight sum((p - p_ref)/sigma)^2)")
+        self.w_cs_st = W.FloatText(value=4.0, description="σ thickness (nm)", style=_S, layout=_LS())
+        self.w_cs_sa = W.FloatText(value=0.5, description="σ tilt (mrad)", style=_S, layout=_LS())
+        self.ramp = None
+        self.tilt_field = None
+        self.disloc = None
+        self.w_ly_smooth = W.Checkbox(value=False, description="smooth thickness + tilt across neighbouring lines",
                                       indent=False, layout=W.Layout(width="360px"),
                                       tooltip="re-fit every line with a penalty towards the running median of its "
                                               "neighbours (15 lines; 5 nm, 1 mrad): removes isolated jumps between "
@@ -1086,6 +1115,13 @@ class App:
         self.w_cmp_full = W.Checkbox(value=False, description="whole pattern", indent=False)
         self.w_cmp_go = W.Button(description="show", icon="eye", layout=W.Layout(width="100px"))
         self.w_cmp_go.on_click(lambda _: self._compare())
+        self.w_cmp_dn = W.BoundedIntText(value=3, min=2, max=6, description="depth layers", style=_S,
+                                         layout=W.Layout(width="200px"))
+        self.w_cmp_depth = W.Button(description="fit Ti displacement per depth layer", icon="align-justify",
+                                    layout=W.Layout(width="300px"),
+                                    tooltip="this pattern only (a few minutes): thickness and tilt of its fit, "
+                                            "one (u, w) per depth layer, multislice computed for its directions")
+        self.w_cmp_depth.on_click(lambda _: self._compare_depth())
         for w in (self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full):
             w.observe(lambda ch: self._compare(quiet=True), names="value")
         self.w_cmp_info = W.HTML()
@@ -1132,6 +1168,11 @@ class App:
                    "Ti displacement fixed at 0), then a library around these results is built and every pattern "
                    "is fitted starting from its line."),
             W.HBox([self.w_ly_angle, self.w_ly_find]), W.HBox([self.w_ly_width, self.w_ly_seg]),
+            W.HTML("<b>Constraints</b> (prefer the local minima consistent with a thickness ramp and a smooth tilt "
+                   "field; the Ti displacement is fitted only for single patterns, step 4)"),
+            W.HBox([self.w_dl_go, self.w_dl_z, self.w_dl_win]),
+            W.HBox([self.w_cs_ramp, self.w_cs_surface, self.w_cs_inc]),
+            W.HBox([self.w_cs_tilt, self.w_cs_knots]), W.HBox([self.w_cs_w, self.w_cs_st, self.w_cs_sa]),
             W.HBox([self.w_ly_avg, self.w_ly_fit, self.w_ly_smooth]), W.HBox([self.w_ly_lib, self.w_ly_all]),
             self.w_ly_info,
             self.w_ly_img])
@@ -1139,6 +1180,7 @@ class App:
         acc_l.set_title(0, "layers: average patterns per line, fit per line")
         acc_l.selected_index = None
         cmp_box = W.VBox([W.HBox([self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full, self.w_cmp_go]),
+                          W.HBox([self.w_cmp_dn, self.w_cmp_depth]),
                           self.w_cmp_info, self.w_cmp_img])
         acc_c = W.Accordion(children=[cmp_box])
         acc_c.set_title(0, "compare data and fitted model (any pattern of the map, any line sum)")
@@ -1453,7 +1495,8 @@ class App:
     def _lib_params(self):
         uw = [float(v) for v in self.w_b_uw.value.replace(";", ",").split(",") if v.strip()]
         radius = self.w_alpha.value + self.w_b_tilt.value + 1.0
-        kc = [float(v) for v in self.w_b_kc.value.replace(";", ",").split(",") if v.strip()] or [0.0, 0.0]
+        tc = [float(v) for v in self.w_b_kc.value.replace(";", ",").split(",") if v.strip()] or [0.0, 0.0]
+        kc = ms.library_centre_for_tilt(tc[:2])           # crystal tilt centre -> centre of the directions
         return dict(material=self._materials()[self.w_b_mat.value], zone=self.w_zone.value,
                     energy_eV=self.w_E.value * 1e3, radius_mrad=radius, step_mrad=self.w_b_step.value,
                     g_max_inv_A=self.w_b_gmax.value, max_thickness_nm=self.w_b_tmax.value, u_pm=tuple(uw),
@@ -1559,7 +1602,7 @@ class App:
         name = (f"lib_{p['material'].name}_{p['zone'].strip('[]')}_{p['energy_eV'] / 1e3:.0f}kV_"
                 f"{p['radius_mrad']:.1f}mrad")
         if any(p["k_centre_mrad"]):
-            name += f"_at{p['k_centre_mrad'][0]:+.1f}{p['k_centre_mrad'][1]:+.1f}"
+            name += f"_tilt{-p['k_centre_mrad'][0]:+.1f}{-p['k_centre_mrad'][1]:+.1f}"
         if p["min_thickness_nm"] > 0 or p["max_thickness_nm"] != 50:
             name += f"_{p['min_thickness_nm']:.0f}-{p['max_thickness_nm']:.0f}nm"
         if len(p["u_pm"]) == 1 and len(p["w_pm"]) == 1:
@@ -1907,8 +1950,78 @@ class App:
                 res = ly.smooth_lines(self.line_avg, fit, res, reds, progress=self.job.progress,
                                       stop=self.job.stopped, log=self.log)
             self.line_result, self.line_reds = res, reds
+            if self.w_cs_ramp.value or self.w_cs_tilt.value:
+                res = self._constrain_lines(fit, res, reds)
+                self.line_result = res
             self._ly_show()
             self._check_tilt_limit(res.params[:, 1:3])
+        self.job.run(work)
+
+    def _constrain_lines(self, fit, res, reds):
+        """Thickness ramp (consistent with the local minima of every 3rd line) and tilt field (cubic spline,
+        separate regions between dislocations); the lines are re-fitted with penalties towards them."""
+        g = self.line_avg.groups
+        step = self.w_step.value
+        nb = cs.group_neighbours(g)
+        ref = np.full_like(res.params, np.nan)
+        sig = np.full(res.params.shape[1], np.inf)
+        if self.w_cs_ramp.value:
+            side = self.w_cs_surface.value
+            if side == 0:
+                img = self._virtual()
+                cnt = np.array([img[g.index == i].mean() for i in range(g.count)])
+                side = cs.surface_side(g, cnt)
+            L = fit.lim["t"]
+            tg = np.arange(max(L[0], 5.0), L[1] + 1e-9, 5.0)
+            sub = np.nonzero(g.line % 3 == 0)[0]
+            idx, C, _ = cs.thickness_profiles(reds, fit, res, tg, subset=sub, progress=self.job.progress,
+                                              stop=self.job.stopped, log=self.log)
+            self.ramp = cs.fit_ramp(g.s[idx], g.p[idx], tg, C, side, step,
+                                    min_increase=max(0.0, self.w_cs_inc.value / 100.0))
+            r = self.ramp
+            self.w_ly_img.value = plots.ramp_landscape(r)
+            self.log(f"thickness ramp: t = {r.a:.1f} nm + {r.b:.3f} x depth + {r.c:.3f} x along the layers "
+                     f"(surface at {'small' if side > 0 else 'large'} s; mean excess cost {r.score:.3f})")
+            ref[:, 0] = r(g.s, g.p)
+            sig[0] = self.w_cs_st.value
+            res = cs.refit_with_priors(reds, fit, res, ref, sig, weight=self.w_cs_w.value, neighbours=nb,
+                                       progress=self.job.progress, stop=self.job.stopped, log=self.log)
+        if self.w_cs_tilt.value:
+            disl = self.disloc if self.disloc is not None and self.disloc.shape == tuple(self.ds.scan_shape) \
+                else np.zeros(self.ds.scan_shape, bool)
+            for it in range(2):
+                cy = np.round(g.cy).astype(int)
+                cx = np.round(g.cx).astype(int)
+                ok = np.isfinite(res.params).all(1) & ~disl[cy, cx]
+                self.tilt_field = cs.TiltField(self.ds.scan_shape, self.w_cs_knots.value).fit(
+                    g.cy[ok], g.cx[ok], res.params[ok, 1:3], weights=np.sqrt(g.n[ok]), dislocations=disl)
+                ref[:, 1:3] = self.tilt_field(g.cy, g.cx)
+                sig[1:3] = self.w_cs_sa.value
+                self.log(f"tilt field ({self.w_cs_knots.value} x {self.w_cs_knots.value}, {len(self.tilt_field.coef)} "
+                         f"region(s)): rms deviation of the lines "
+                         f"{np.mean(list(self.tilt_field.rms.values()) or [np.nan]):.2f} mrad")
+                res = cs.refit_with_priors(reds, fit, res, ref, sig, weight=self.w_cs_w.value, neighbours=nb,
+                                           progress=self.job.progress, stop=self.job.stopped, log=self.log)
+        res.info["reference"] = ref
+        return res
+
+    def _dislocations(self):
+        if not self._need("cal"):
+            return
+
+        def work():
+            if self.cal.centre_map is None:
+                calm.apply_interpolated(self.cal, self.ds.scan_shape)
+            if getattr(self, "diffuse", None) is None or self.diffuse.shape != tuple(self.ds.scan_shape):
+                self.diffuse = cs.diffuse_map(self.ds, self.cal, progress=self.job.progress, stop=self.job.stopped)
+            img = self._virtual()
+            vac = img > 0.85 * np.percentile(img, 99)
+            self.disloc = cs.find_dislocations(self.diffuse, size=self.w_dl_win.value, z=self.w_dl_z.value,
+                                               exclude=vac, layer_angle_deg=self.w_ly_angle.value)
+            R = cs.remove_layer_profile(self.diffuse, self.w_ly_angle.value, vac)
+            self.w_ly_img.value = plots.dislocation_map(self.diffuse, R, self.disloc, img)
+            self.log(f"dislocation candidates: {100 * self.disloc.mean():.1f} % of the patterns (threshold "
+                     f"{self.w_dl_z.value} σ, window {self.w_dl_win.value} px)")
         self.job.run(work)
 
     def _ly_show(self):
@@ -1918,8 +2031,8 @@ class App:
         g = la.groups
         self.w_ly_img.value = plots.line_profiles(
             g.s * self.w_step.value, res.params, res.names, chi2=res.chi2,
-            feature=(res.feature_data, res.feature_model), seg=g.seg,
-            title=f"line sums at {g.angle_deg:.2f}° (Ti displacement fixed)")
+            feature=(res.feature_data, res.feature_model), seg=g.seg, reference=res.info.get("reference"),
+            title=f"line sums at {g.angle_deg:.2f}° (Ti displacement fixed; dashed: thickness ramp / tilt field)")
         P = res.params
         ok = np.isfinite(P).all(1)
         self.w_ly_info.value = (f"<small>{ok.sum()} lines: thickness {np.nanmin(P[:, 0]):.1f}-{np.nanmax(P[:, 0]):.1f}"
@@ -1932,6 +2045,12 @@ class App:
             self.log("fit the line sums first")
             return
         q = ly.local_library_parameters(self.line_result, self.w_alpha.value)
+        if self.ramp is not None:                        # thickness range of the ramp over the scan (+- 2 sigma)
+            from .layers import _coords
+            sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+            tt = self.ramp(sc, pc)
+            q["min_thickness_nm"] = round(max(0.0, float(np.nanmin(tt)) - 2 * self.w_cs_st.value), 1)
+            q["max_thickness_nm"] = round(float(np.nanmax(tt)) + 2 * self.w_cs_st.value, 1)
         self.w_b_kc.value = f"{q['k_centre_mrad'][0]:.2f}, {q['k_centre_mrad'][1]:.2f}"
         self.w_b_tilt.value = q["max_tilt_mrad"]
         self.w_b_tmin.value = q["min_thickness_nm"]
@@ -1966,9 +2085,29 @@ class App:
                         out.append(q)
                 return out
             roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+            reference = None
+            if self.ramp is not None or self.tilt_field is not None:
+                from .layers import _coords
+                sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+                npar = fit.nparam
+
+                def reference(iy, ix):
+                    ref = np.full(npar, np.nan)
+                    sig = np.full(npar, np.inf)
+                    if self.ramp is not None:
+                        ref[0], sig[0] = self.ramp(sc[iy, ix], pc[iy, ix]), self.w_cs_st.value
+                    if self.tilt_field is not None:
+                        tt = self.tilt_field(iy, ix)[0]
+                        if np.isfinite(tt).all():
+                            ref[1:3], sig[1:3] = tt, self.w_cs_sa.value
+                    return ref, sig
             self.result = ly.fit_patterns_streaming(self.ds, self.cal, fit, prior, roi=roi,
                                                     n_threads=self.w_threads.value, progress=self.job.progress,
-                                                    stop=self.job.stopped, log=self.log)
+                                                    stop=self.job.stopped, log=self.log, reference=reference,
+                                                    prior_weight=self.w_cs_w.value)
+            if getattr(fit.model, "n_outside", 0):
+                self.log(f"⚠ {fit.model.n_outside} patterns needed directions outside the libraries (clamped): "
+                         f"build libraries around the right tilt centre with a larger max. tilt")
             self.result_fitter = fit
             self.mapfitter = None
             self._check_tilt_limit(self.result.params[..., 1:3])
@@ -1995,25 +2134,8 @@ class App:
                 where = (f"line {g} ({la.groups.s[g] * self.w_step.value:.2f} nm across the layers, segment "
                          f"{la.groups.seg[g] + 1}, {la.groups.n[g]} patterns)")
             else:
-                R, fit = self.result, self.result_fitter
-                if R is None or fit is None:
-                    raise ValueError("fit a map first")
-                iy = int(np.clip(self.w_cmp_a.value, 0, R.shape[0] - 1))
-                ix = int(np.clip(self.w_cmp_b.value, 0, R.shape[1] - 1))
-                p = R.params[iy, ix]
-                if not np.isfinite(p).all():
-                    raise ValueError(f"pattern ({iy}, {ix}) of the map is not fitted")
-                b = R.bin
-                y0, _, x0, _ = R.info.get("roi") or (0, 0, 0, 0)
-                ys, xs = y0 + iy * b, x0 + ix * b
-                frame = np.asarray(self.ds.rows(ys, ys + b, xs, xs + b), np.float32).sum((0, 1))
-                if R.centre is not None and np.isfinite(R.centre[iy, ix]).all():
-                    c, G = R.centre[iy, ix], R.lattice[iy, ix]
-                else:
-                    c = np.nanmean(self.cal.centre_map[ys:ys + b, xs:xs + b].reshape(-1, 2), 0)
-                    G = np.nanmean(self.cal.G_map[ys:ys + b, xs:xs + b].reshape(-1, 2, 2), 0)
-                red = fm.reduce_frame(frame, c, G, fit.model, fit.opt.gain)
-                frame_shape = frame.shape
+                red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
+                frame_shape = tuple(self.ds.det_shape)
                 where = f"map pixel ({iy}, {ix}) = scan ({ys}, {xs})" + (f", {b}x{b} binned" if b > 1 else "")
             M, sc, bg = fit.predict(red, p)
             chi, Ld, Lm = fit.chi2(red, p)
@@ -2034,6 +2156,49 @@ class App:
         except Exception as e:  # noqa: BLE001
             if not quiet:
                 self.w_cmp_info.value = _html_ok(html.escape(str(e)), False)
+
+    def _cmp_pattern(self):
+        """(reduced pattern, parameters, fitter, description) of the map pattern chosen in the viewer."""
+        R, fit = self.result, self.result_fitter
+        if R is None or fit is None:
+            raise ValueError("fit a map first")
+        iy = int(np.clip(self.w_cmp_a.value, 0, R.shape[0] - 1))
+        ix = int(np.clip(self.w_cmp_b.value, 0, R.shape[1] - 1))
+        p = R.params[iy, ix]
+        if not np.isfinite(p).all():
+            raise ValueError(f"pattern ({iy}, {ix}) of the map is not fitted")
+        b = R.bin
+        y0, _, x0, _ = R.info.get("roi") or (0, 0, 0, 0)
+        ys, xs = y0 + iy * b, x0 + ix * b
+        frame = np.asarray(self.ds.rows(ys, ys + b, xs, xs + b), np.float32).sum((0, 1))
+        if R.centre is not None and np.isfinite(R.centre[iy, ix]).all():
+            c, G = R.centre[iy, ix], R.lattice[iy, ix]
+        else:
+            c = np.nanmean(self.cal.centre_map[ys:ys + b, xs:xs + b].reshape(-1, 2), 0)
+            G = np.nanmean(self.cal.G_map[ys:ys + b, xs:xs + b].reshape(-1, 2, 2), 0)
+        red = fm.reduce_frame(frame, c, G, fit.model, fit.opt.gain)
+        return red, p, fit, (iy, ix, ys, xs, b)
+
+    def _compare_depth(self):
+        if self.w_cmp_src.value != "map":
+            self.w_cmp_info.value = _html_ok("the Ti displacement is fitted for single patterns only: choose a "
+                                             "pattern of the map", False)
+            return
+
+        def work():
+            red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
+            r = dp.fit_depth_pattern(red, fit.model, p, n_slabs=self.w_cmp_dn.value, log=self.log,
+                                     progress=self.job.progress, stop=self.job.stopped)
+            r.info.update(region=(ys, xs, b))
+            self.depth_results.append(r)
+            rows = "".join(f"<tr><td>{i + 1}</td><td>{a:.1f} ± {sa:.1f}</td><td>{w_:.1f} ± {sw:.1f}</td></tr>"
+                           for i, ((a, w_), (sa, sw)) in enumerate(zip(r.params, r.sigma)))
+            self.w_cmp_info.value = (
+                f"<small>depth layers of scan ({ys}, {xs}), {r.info['material']}, {r.info['thickness_nm']:.1f} nm "
+                f"(layer 1 = beam entrance): reduced chi2 {r.info['reduced_chi2_single']:.2f} (one displacement) -> "
+                f"{r.info['reduced_chi2']:.2f}, significance {r.significance():.0f} σ</small>"
+                f"<table><tr><th>layer</th><th>u (pm)</th><th>w (pm)</th></tr>{rows}</table>")
+        self.job.run(work)
 
     def _depth(self):
         if self.mapfitter is None or self.result is None:

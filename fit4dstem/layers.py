@@ -121,6 +121,9 @@ class LineGroups:
     seg: np.ndarray              # (n,) segment along the line
     line: np.ndarray             # (n,) line number
     n: np.ndarray                # (n,) number of patterns
+    p: np.ndarray = None         # (n,) mean coordinate along the lines (scan px from the centre)
+    cy: np.ndarray = None        # (n,) centroid (scan row)
+    cx: np.ndarray = None        # (n,) centroid (scan column)
 
     @property
     def count(self):
@@ -152,8 +155,16 @@ def line_groups(scan_shape, angle_deg=0.0, width_px=1.0, segments=1, roi=None, m
     index[use] = gid[inv]
     kk = keys[keep]
     ln, sg = kk // segments, kk % segments
-    sc = np.array([s[index == g].mean() for g in range(keep.sum())])
-    return LineGroups(float(angle_deg), float(width_px), int(segments), index, sc, sg, ln, counts[keep])
+    ng = int(keep.sum())
+    flat = index.ravel()
+    ok = flat >= 0
+    cnt = np.bincount(flat[ok], minlength=ng).astype(float)
+
+    def mean_of(v):
+        return np.bincount(flat[ok], weights=v.ravel()[ok], minlength=ng) / np.maximum(cnt, 1)
+    Yc, Xc = np.mgrid[0:scan_shape[0], 0:scan_shape[1]].astype(float)
+    return LineGroups(float(angle_deg), float(width_px), int(segments), index, mean_of(s), sg, ln, counts[keep],
+                      mean_of(p), mean_of(Yc), mean_of(Xc))
 
 
 # ---------------------------------------------------------------------------------------------- averaging
@@ -399,11 +410,13 @@ def line_prior(groups: LineGroups, result: LineResult):
 
 
 def fit_patterns_streaming(ds, cal, fitter, prior, roi=None, block=16, n_threads=1, progress=None, stop=None,
-                           log=None, refine_lattice=None):
+                           log=None, refine_lattice=None, reference=None, prior_weight=0.2):
     """Fit every pattern (no binning) of the ROI, row block by row block (only one block of reduced patterns is
     held in memory, so whole 4D data sets can be fitted).  Each pattern starts from ``prior(iy, ix)`` (e.g. the fit
     of its line, :func:`line_prior`) and from its already fitted neighbours (left / right in its row, the row
-    above); the best start is refined by a local fit.  Returns a fitting.MapResult (bin 1)."""
+    above); the best start is refined by a local fit.  ``reference(iy, ix)`` -> (p_ref, sigma) adds a penalty
+    towards p_ref (e.g. the thickness ramp and the tilt field; NaN / inf: no constraint) with ``prior_weight``.
+    Returns a fitting.MapResult (bin 1)."""
     import threading
 
     from . import fitting as fm
@@ -427,6 +440,13 @@ def fit_patterns_streaming(ds, cal, fitter, prior, roi=None, block=16, n_threads
         c = cal.centre_map[iy, ix] if cal.centre_map is not None else cal.centre0
         G = cal.G_map[iy, ix] if cal.G_map is not None else cal.G0
         red = fm.reduce_frame(frame, c, G, fitter.model, fitter.opt.gain)
+        if reference is not None:
+            ref, sig = reference(iy, ix)
+            if ref is not None:
+                ref = np.asarray(ref, float)
+                sig = np.asarray(sig, float)
+                keep = np.isfinite(ref) & np.isfinite(sig)
+                red._prior = (np.where(keep, ref, 0.0), np.where(keep, sig, np.inf))
         starts = list(prior(iy, ix))
         for da, db in ((0, -1), (0, 1), (-1, 0), (-1, -1), (-1, 1)):
             aa, bb = a + da, b + db
@@ -453,6 +473,9 @@ def fit_patterns_streaming(ds, cal, fitter, prior, roi=None, block=16, n_threads
         R.lattice[a, b] = red.G
         R.done[a, b] = True
 
+    old_w = fitter.opt.prior_weight
+    if reference is not None:
+        fitter.opt.prior_weight = prior_weight
     for by0 in range(y0, y1, block):
         by1 = min(y1, by0 + block)
         blk = np.asarray(ds.rows(by0, by1, x0, x1), np.float32)
@@ -477,7 +500,9 @@ def fit_patterns_streaming(ds, cal, fitter, prior, roi=None, block=16, n_threads
         for t in th:
             t.join()
         if stop and stop():
+            fitter.opt.prior_weight = old_w
             raise InterruptedError("stopped")
+    fitter.opt.prior_weight = old_w
     if log:
         log(f"fitted {done[0]} patterns in {time.time() - t0:.0f} s")
     return R

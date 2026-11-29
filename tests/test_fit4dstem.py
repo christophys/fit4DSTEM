@@ -209,3 +209,32 @@ def test_line_sums_and_pattern_fits(libs, tmp_path):
     assert R.done.all()
     err_u = np.abs(R.params[..., 3] - T["u_pm"])
     assert np.median(err_u) < 3.0, err_u
+
+
+def test_centred_library_matches_zone_library(libs):
+    """A library around a crystal tilt T (directions centred on -T) renders the same pattern as a zone-centred
+    library; the fitter's tilt bounds are centred on T."""
+    mat = cr.MATERIALS["BaTiO3"]
+    kw = dict(zone="[100]", energy_eV=60e3, step_mrad=0.5, g_max_inv_A=0.6, max_thickness_nm=6, u_pm=(0,), w_pm=(0,),
+              sampling=0.12, log=None)
+    T = (1.5, -1.0)
+    zone = ms.build_library(mat, radius_mrad=7.0, **kw)
+    cent = ms.build_library(mat, radius_mrad=5.0, k_centre_mrad=ms.library_centre_for_tilt(T), **kw)
+    S = syn.make_dataset(libs, scan_shape=(3, 3), det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0)
+    cal = calm.initial_calibration(S["data"].reshape(-1, 96, 96))
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry, cal.mrad_per_px = best["B"], cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    m = cal.measure(S["data"][0, 0])
+    out = []
+    for lib in (zone, cent):
+        model = fm.DetectorModel({"BaTiO3": lib}, cal)
+        red = fm.reduce_frame(S["data"][0, 0], m["c"], m["G"], model)
+        out.append(model.render(model.curves(5.0, 0.0, 0.0), red.geo, T))
+        if lib is cent:
+            assert np.allclose(model.limits()["tilt_centre"], T)
+            assert getattr(model, "n_outside", 0) == 0
+            model.window(red.geo, T, margin=0.0)
+            assert getattr(model, "n_outside", 0) == 0
+    assert np.abs(out[0] - out[1]).max() < 2e-3 * out[0].max()

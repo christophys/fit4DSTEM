@@ -135,7 +135,7 @@ def profile(x, ys, labels, xlabel="", ylabel="", title="", errors=None):
     return png(fig)
 
 
-def line_profiles(s_nm, params, names, chi2=None, feature=None, seg=None, title=""):
+def line_profiles(s_nm, params, names, chi2=None, feature=None, seg=None, title="", reference=None):
     """Fitted parameters of the line sums across the layers (one curve per segment along the lines)."""
     params = np.asarray(params, float)
     s_nm = np.asarray(s_nm, float)
@@ -150,7 +150,10 @@ def line_profiles(s_nm, params, names, chi2=None, feature=None, seg=None, title=
         m = seg == k
         o = np.argsort(s_nm[m])
         for ax, (i, n) in zip(axs, panels):
-            ax.plot(s_nm[m][o], params[m, i][o], ".-", ms=3, lw=0.8, label=f"segment {k + 1}")
+            ln = ax.plot(s_nm[m][o], params[m, i][o], ".-", ms=3, lw=0.8, label=f"segment {k + 1}")
+            if reference is not None and np.isfinite(np.asarray(reference)[m, i]).any():
+                ax.plot(s_nm[m][o], np.asarray(reference)[m, i][o], "--", lw=0.8, color=ln[0].get_color(),
+                        alpha=0.7)
             ax.set_ylabel(n.replace("_", " "), fontsize=8)
         j = len(panels)
         if chi2 is not None:
@@ -181,3 +184,42 @@ def compare_detail(data, model, centre, half=40, title=""):
     ny, nx = data.shape
     sl = (slice(max(0, cy - half), min(ny, cy + half + 1)), slice(max(0, cx - half), min(nx, cx + half + 1)))
     return compare(np.asarray(data)[sl], np.asarray(model)[sl], title=title)
+
+
+def dislocation_map(diffuse, residual, mask, counts):
+    """Diffuse ratio, the same minus the profile along the layers, and the dislocation candidates."""
+    fig, axs = plt.subplots(1, 3, figsize=(13, 4.3))
+    im = axs[0].imshow(diffuse, cmap="magma", vmin=np.percentile(diffuse, 1), vmax=np.percentile(diffuse, 99.5))
+    fig.colorbar(im, ax=axs[0], shrink=0.8)
+    axs[0].set_title("diffuse ratio (gaps / discs)", fontsize=9)
+    v = np.nanpercentile(np.abs(residual), 98)
+    im = axs[1].imshow(residual, cmap="RdBu_r", vmin=-v, vmax=v)
+    fig.colorbar(im, ax=axs[1], shrink=0.8)
+    axs[1].set_title("minus the profile along the layers", fontsize=9)
+    axs[2].imshow(counts, cmap="gray")
+    if mask is not None and mask.any():
+        axs[2].contour(mask, [0.5], colors="r", linewidths=0.8)
+    axs[2].set_title(f"dislocation candidates ({100 * np.mean(mask):.1f} %)", fontsize=9)
+    for a in axs:
+        a.set_xticks([])
+        a.set_yticks([])
+    fig.tight_layout()
+    return png(fig)
+
+
+def ramp_landscape(ramp):
+    """Mean relative excess cost of linear thickness ramps (thickness nearest the surface vs slope): the competing
+    ramp families, and the chosen one."""
+    L = ramp.info["landscape"]
+    t0, b = ramp.info["landscape_t0"], ramp.info["landscape_slope"]
+    fig, ax = plt.subplots(figsize=(6.5, 4.8))
+    im = ax.imshow(L, origin="lower", aspect="auto", extent=(b[0], b[-1], t0[0], t0[-1]), cmap="viridis_r",
+                   vmax=np.nanpercentile(L, 60))
+    fig.colorbar(im, ax=ax, label="mean relative excess cost")
+    ax.plot([ramp.b], [ramp.info["t_surface"]], "r+", ms=14, mew=2)
+    ax.set_xlabel("slope (nm thickness per nm from the surface)", fontsize=8)
+    ax.set_ylabel("thickness nearest the surface (nm)", fontsize=8)
+    ax.set_title(f"thickness ramp: {ramp.info['t_surface']:.0f} -> {ramp.info['t_far']:.0f} nm "
+                 f"(min. increase {100 * ramp.info['min_increase']:.0f} %)", fontsize=9)
+    fig.tight_layout()
+    return png(fig)

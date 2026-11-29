@@ -186,6 +186,9 @@ class DetectorModel:
         lo_y, hi_y = geo.ky.min() - ty - margin, geo.ky.max() - ty + margin
         n = len(k)
 
+        if margin == 0.0 and (lo_x < k[0] - dk or hi_x > k[-1] + dk or lo_y < k[0] - dk or hi_y > k[-1] + dk):
+            self.n_outside = getattr(self, "n_outside", 0) + 1       # directions beyond the library: clamped
+
         def rng(lo, hi):
             i0 = int(np.clip(np.floor((lo - k[0]) / dk), 0, n - 2))
             i1 = int(np.clip(np.ceil((hi - k[0]) / dk) + 1, i0 + 2, n))
@@ -217,8 +220,10 @@ class DetectorModel:
         tmax = min(l.thickness_nm[-1] for l in self.libs.values())
         tmin = max(l.thickness_nm[0] for l in self.libs.values())
         tilt_max = max(0.0, lib.k[-1] - self.cal.radius_px * (self.cal.mrad_per_px or 0) - 0.5)
+        # the incident direction relative to the crystal is (pixel direction - crystal tilt): a library whose
+        # directions are centred on k0 serves crystal tilts around -k0
         return dict(t=(tmin, tmax), u=(lib.u[0], lib.u[-1]), w=(lib.w[0], lib.w[-1]), tilt=tilt_max,
-                    tilt_centre=tuple(float(v) for v in lib.k0))
+                    tilt_centre=tuple(float(-v) for v in lib.k0))
 
 
 # ====================================================================== reduced data ==

@@ -135,6 +135,29 @@ stack. Summing them gives about 10⁸ counts per line without mixing the layers 
    and from its fitted neighbours. The data are streamed in row blocks, so whole scans fit in memory. This takes
    about 0.5 s per pattern on two cores with a local library.
 
+**Constraints between patterns** (fits of thick crystals have several nearly equivalent minima):
+
+* **Thickness ramp.** A lamella of surface layers is thinnest at the surface. For every third line the cost is
+  computed as a function of thickness (tilt and fraction optimized). The linear ramp t = a + b·d + c·q is then
+  chosen to be most consistent with the local minima of all lines. Here d is the distance from the surface
+  (b ≥ 0) and |c| is small, so the ramp runs roughly perpendicular to the layers. The surface side is detected
+  from the counts or set by hand.
+* **Tilt field.** A cubic B-spline with 6 × 6 control points across the field of view, fitted robustly (Huber).
+  It is fitted separately in the regions bounded by dislocations, so the tilt can change abruptly only there.
+* **Dislocations.** The diffuse ratio (counts between the discs / counts inside them) minus its profile along the
+  layers. Local outliers above a threshold count as dislocations. Thickness stripes (FIB curtaining) can look
+  similar.
+* The lines are re-fitted with penalties towards the ramp and the field: the cost is multiplied by
+  1 + w·Σ((p − p_ref)/σ)², with defaults w = 0.2, σ_t = 4 nm and σ_tilt = 0.5 mrad. The same priors are used for
+  the single patterns. The Ti displacement is fitted only for single patterns, never for line sums.
+* **Depth layers.** For a single pattern of the map, *fit Ti displacement per depth layer* (viewer, default 3
+  layers) fits one (u, w) per layer. Thickness and tilt stay at the pattern's fit, and the multislice is
+  computed only for that pattern's directions (a few minutes). It reports the χ² of one displacement vs. the
+  layers and the correlations.
+
+A library for crystal tilts around T is centred on the incident directions −T (the direction relative to the
+crystal is pixel direction − tilt; `multislice.library_centre_for_tilt`). The builder takes the crystal tilt.
+
 **Disc feature size** is an additional figure of merit. It is √(V/D), with V the variance of the pixels about
 their disc mean and D the mean squared difference of adjacent pixels. Both are corrected for Poisson noise, so
 the measure is unbiased for single patterns. Thin crystals give slowly varying discs (large values), thick
