@@ -116,6 +116,84 @@ Lessons from (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice cross-sections (Dectris
   Tilt and thickness are reproducible between neighbouring patterns. The Ti displacements are **not** reliable
   under these conditions. An optional thickness range (tab 3) can encode an EELS prior.
 
+## Layers: fit per line first (tab 3, "layers")
+
+In a superlattice cross-section, all patterns on a line parallel to the layers share their position in the layer
+stack. Summing them gives about 10⁸ counts per line without mixing the layers (unlike square binning).
+
+1. **Layer angle**: from the strongest periodicity of the virtual image, refined by maximizing the contrast of the
+   profile across the lines. It need not be a scan axis and can be edited. **Segments** cut every line along the
+   layers, e.g. for a bent lamella.
+2. **Fit thickness and tilt per line** with the Ti displacement fixed at 0. One-structure libraries are enough,
+   so they can cover a wide range (e.g. to 100 nm and 20 mrad in minutes). Neighbouring lines seed each other,
+   with a global search every 8 lines. An optional **smoothing** pass re-fits each line with a penalty towards
+   the running median of its neighbours.
+3. **Library around the line results**: the builder takes the median tilt as the centre of its direction grid
+   (`k_centre_mrad`), the spread of the tilts as its range and the thickness range of the lines. Such a library
+   is much smaller than one centred on the zone axis.
+4. **Fit all patterns of the lines** with the Ti displacement. Every pattern starts from the result of its line
+   and from its fitted neighbours. The data are streamed in row blocks, so whole scans fit in memory. This takes
+   about 0.5 s per pattern on two cores with a local library.
+
+**Constraints between patterns** (fits of thick crystals have several nearly equivalent minima):
+
+* **Thickness ramp.** A lamella of surface layers is thinnest at the surface. For every third line the cost is
+  computed as a function of thickness (tilt and fraction optimized). The linear ramp t = a + b·d + c·q is then
+  chosen to be most consistent with the local minima of all lines. Here d is the distance from the surface
+  (b ≥ 0) and |c| is small, so the ramp runs roughly perpendicular to the layers. The surface side is detected
+  from the counts or set by hand.
+* **Tilt field.** A cubic B-spline with 6 × 6 control points across the field of view, fitted robustly (Huber).
+  It is fitted separately in the regions bounded by dislocations, so the tilt can change abruptly only there.
+* **Dislocations.** The diffuse ratio (counts between the discs / counts inside them) minus its profile along the
+  layers. Local outliers above a threshold count as dislocations. Thickness stripes (FIB curtaining) can look
+  similar.
+* The lines are re-fitted with penalties towards the ramp and the field: the cost is multiplied by
+  1 + w·Σ((p − p_ref)/σ)², with defaults w = 0.2, σ_t = 4 nm and σ_tilt = 0.5 mrad. The same priors are used for
+  the single patterns. The Ti displacement is fitted only for single patterns, never for line sums.
+* **Depth layers.** For a single pattern of the map, *fit Ti displacement per depth layer* (viewer, default 3
+  layers) fits one (u, w) per layer. Thickness and tilt stay at the pattern's fit, and the multislice is
+  computed only for that pattern's directions (a few minutes). It reports the χ² of one displacement vs. the
+  layers and the correlations.
+
+### Monotonic pixels first (steps 5, 6)
+
+A detector pixel belongs to one disc (fixed g) and one incident direction. Its excitation error s_g changes with
+the crystal tilt. `fit4dstem.monotonic` asks which pixels pin a parameter down without nearby local minima:
+
+* **Step 5, Bloch-wave analysis.** abTEM Bloch waves of BaTiO3 for the directions around the line results and
+  thicknesses 0–150 nm (one diagonalization per direction, about 0.1 s). For the strongest discs (default 35)
+  three scores are computed:
+  * thickness: the length of the monotonic stretch of I(t) around the current thickness, after a 2 nm
+    smoothing, with full score at ≥ 15 nm;
+  * tilt: the monotonicity of I when the direction is moved ±3 mrad along g, i.e. when s_g changes;
+  * after the thickness is known, u and w: the monotonicity of I over ±40 pm (9 structures each).
+
+  No pixel is monotonic over 0–150 nm at 60 kV. The curves have 20–30 extrema, so the thickness score measures
+  the stretch around the estimate.
+* **Step 6, annealed weights.** Each pixel's weight is 1 + α·score. The first stage is strongly weighted
+  (α = 9 for thickness/tilt, 30 for u/w) and picks the best of several starts, including a thickness ladder of
+  ±6/12/20 nm. Each later stage starts from the previous solution with a smaller α (9 → 3 → 1 → 0; 30 → 3 → 0).
+  A stage is accepted only when the unweighted reduced χ² does not get worse.
+* **Bins.** The scan is first binned (default 4 horizontal × 1 vertical). The bins are fitted for thickness and
+  tilt (u = w = 0), then the displacement monotonicity is computed, then u, w (with thickness and tilt held
+  near the bin result). Finally the bins are dissolved, and every single pattern is refined from its bin with
+  priors towards it.
+* **Sign check.** In thick BaTiO3 the sign of the displacement changes χ² by only ~1 %. After the u, w stage,
+  every bin is therefore refitted from (−u, w), (u, −w) and (−u, −w), and the lowest cost is kept.
+* **Pure layers.** A square wave of the layer period is fitted to the line results, with the SrTiO3 share and
+  phase free and blurred by a Gaussian for the probe (`constraints.LayerModel`), then set to 0/1. It is the
+  prior for the SrTiO3 fraction f (σ_f = 0.15), so mixtures remain only at the interfaces.
+
+A library for crystal tilts around T is centred on the incident directions −T (the direction relative to the
+crystal is pixel direction − tilt; `multislice.library_centre_for_tilt`). The builder takes the crystal tilt.
+
+**Disc feature size** is an additional figure of merit. It is √(V/D), with V the variance of the pixels about
+their disc mean and D the mean squared difference of adjacent pixels. Both are corrected for Poisson noise, so
+the measure is unbiased for single patterns. Thin crystals give slowly varying discs (large values), thick
+crystals fine detail. The cost is multiplied by 1 + w·ln²(L_model/L_data) (option *feature-size weight*, default
+10). **Compare data and model** shows any pattern of the map or any line sum next to its fitted model, with the
+residual, χ² and both feature sizes.
+
 ## Validation (synthetic data, `examples/run_synthetic.py`)
 
 The test data set is a [100] cross-section of a (BaTiO₃)₁₂/(SrTiO₃)₅ superlattice with a vortex-like

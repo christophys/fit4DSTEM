@@ -234,6 +234,9 @@ class Library:
         self.k = np.asarray(k_axis, float)
         self.meta = dict(meta)
         self.Lz = float(self.meta["cell_A"][2])
+        # centre of the direction grid (mrad, projection axes): the grid k covers k_centre + k (a library built
+        # around a known crystal tilt)
+        self.k0 = np.asarray(self.meta.get("k_centre_mrad", (0.0, 0.0)), float)
 
     # ------------------------------------------------------------------ io
     def save(self, path):
@@ -371,7 +374,10 @@ class Library:
         return np.maximum(out, 0.0)
 
     def sample(self, curves, gi, kx, ky, window=None):
-        """Bilinear sampling of curves[gi] at incident directions (kx, ky) mrad (arrays of equal length)."""
+        """Bilinear sampling of curves[gi] at incident directions (kx, ky) mrad (arrays of equal length; absolute,
+        i.e. relative to the zone axis)."""
+        if self.k0[0] or self.k0[1]:
+            kx, ky = kx - self.k0[0], ky - self.k0[1]
         if window is None:
             return sample_curves(curves, self.k, gi, kx, ky)
         return sample_curves(curves, self.k[window[0]:window[1]], gi, kx, ky, self.k[window[2]:window[3]])
@@ -393,13 +399,23 @@ def sample_curves(curves, k_axis, gi, kx, ky, ky_axis=None):
             + (1 - tx) * ty * c[gi, x0, y0 + 1] + tx * ty * c[gi, x0 + 1, y0 + 1])
 
 
+def library_centre_for_tilt(tilt_mrad):
+    """k_centre_mrad of a library for crystal tilts around tilt_mrad (directions relative to the crystal are
+    pixel direction - tilt)."""
+    return tuple(-float(v) for v in tilt_mrad)
+
+
 def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_mrad=0.5, g_max_inv_A=1.3,
                   max_thickness_nm=50.0, u_pm=(-40, -25, -12, 0, 12, 25, 40), w_pm=(-40, -25, -12, 0, 12, 25, 40),
                   sampling=0.08, slices_per_cell=None, B=None, absorption=0.03, device="cpu", batch=None,
-                  progress=None, stop=None, path=None, log=print):
+                  progress=None, stop=None, path=None, log=print, k_centre_mrad=(0.0, 0.0), min_thickness_nm=0.0):
     """Compute a rocking-curve library (see :class:`Library`).  Returns the Library (and saves it to ``path``).
 
-    radius_mrad must cover the convergence semi-angle + the largest tilt to be fitted (+ the disc edge)."""
+    radius_mrad must cover the convergence semi-angle + the largest tilt to be fitted (+ the disc edge), measured
+    from ``k_centre_mrad``, the centre of the incident directions relative to the zone axis.  The direction relative
+    to the crystal is (pixel direction - crystal tilt), so a library for crystal tilts around T has
+    k_centre_mrad = -T (see :func:`library_centre_for_tilt`); it is much smaller than one centred on the zone axis.  Only thicknesses from ``min_thickness_nm`` to ``max_thickness_nm``
+    are stored (the multislice still starts at the entrance surface)."""
     eng = Engine(material, zone, energy_eV, sampling, slices_per_cell, B, absorption, device)
     hk, gv = cr.reflections(material, zone, g_max_inv_A)
     if g_max_inv_A > eng.g_limit:
@@ -407,11 +423,12 @@ def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_
                          f"use a finer sampling")
     k_axis, mask = direction_grid(radius_mrad, step_mrad)
     KX, KY = np.meshgrid(k_axis, k_axis, indexing="ij")
-    dirs = np.stack([KX[mask], KY[mask]], 1)
+    dirs = np.stack([KX[mask], KY[mask]], 1) + np.asarray(k_centre_mrad, float)[None]
     n_max = int(math.ceil(max_thickness_nm * 10 / eng.Lz))
-    cells = np.arange(1, n_max + 1)
+    n_min = max(1, min(n_max, int(math.floor(min_thickness_nm * 10 / eng.Lz))))
+    cells = np.arange(n_min, n_max + 1)
     nk = len(k_axis)
-    data = np.zeros((len(u_pm), len(w_pm), n_max, len(hk), nk, nk), np.float16)
+    data = np.zeros((len(u_pm), len(w_pm), len(cells), len(hk), nk, nk), np.float16)
     n_struct = len(u_pm) * len(w_pm)
     t0 = time.time()
     k = 0
@@ -419,7 +436,7 @@ def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_
         for b, w in enumerate(w_pm):
             sub = None if progress is None else (lambda f, k=k: progress((k + f) / n_struct))
             I = eng.run([(n_max, u, w)], dirs, hk, record=cells, batch=batch, progress=sub, stop=stop)
-            full = np.zeros((n_max, len(hk), nk, nk), np.float32)
+            full = np.zeros((len(cells), len(hk), nk, nk), np.float32)
             full[:, :, mask] = np.transpose(I, (0, 2, 1))
             data[a, b] = full.astype(np.float16)
             k += 1
@@ -429,7 +446,8 @@ def build_library(material, zone="[110]", energy_eV=60e3, radius_mrad=8.0, step_
                     f"{el:.0f} s, about {el / k * (n_struct - k):.0f} s left")
     meta = eng.describe()
     meta.update(radius_mrad=radius_mrad, step_mrad=step_mrad, g_max_inv_A=g_max_inv_A,
-                max_thickness_nm=max_thickness_nm, created=time.strftime("%Y-%m-%dT%H:%M:%S"))
+                max_thickness_nm=max_thickness_nm, min_thickness_nm=float(cells[0] * eng.Lz / 10),
+                k_centre_mrad=[float(v) for v in k_centre_mrad], created=time.strftime("%Y-%m-%dT%H:%M:%S"))
     lib = Library(data, u_pm, w_pm, cells, hk, gv, k_axis, meta)
     if path:
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)

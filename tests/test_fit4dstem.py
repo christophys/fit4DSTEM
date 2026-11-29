@@ -158,3 +158,122 @@ def test_nion_convert_npy_and_zip(tmp_path):
             d = h["entry1/measurement/event1/image1/image_4d/real"]
             assert d.dtype == np.uint16
             assert np.array_equal(d[()], data)
+
+
+def test_library_tilt_centre():
+    mat = cr.MATERIALS["SrTiO3"]
+    kw = dict(zone="[100]", energy_eV=60e3, step_mrad=0.5, g_max_inv_A=0.5, max_thickness_nm=6, u_pm=(0,), w_pm=(0,),
+              sampling=0.15, log=None)
+    a = ms.build_library(mat, radius_mrad=4.0, **kw)
+    b = ms.build_library(mat, radius_mrad=2.0, k_centre_mrad=(1.5, -1.0), min_thickness_nm=3.0, **kw)
+    assert b.thickness_nm[0] >= 2.5 and np.allclose(b.k0, (1.5, -1.0))
+    n = b.cells[2]
+    ca = a.curves(n, 0, 0)
+    cb = b.curves(n, 0, 0)
+    gi = np.arange(len(a.hk))
+    kx, ky = np.full(len(gi), 1.2), np.full(len(gi), -0.6)          # absolute directions (mrad)
+    assert np.allclose(a.sample(ca, gi, kx, ky), b.sample(cb, gi, kx, ky), rtol=2e-3, atol=1e-6)
+
+
+def test_line_sums_and_pattern_fits(libs, tmp_path):
+    from fit4dstem import layers as ly
+    shape = (6, 5)
+    T = syn.truth_fields(shape, t_range_nm=(10.0, 10.0), amp_pm=12.0, tilt_amp_mrad=0.0)
+    S = syn.make_dataset(libs, scan_shape=shape, det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0, dose=4e5,
+                         descan_px=(0.0, 0.0), descan_quad_px=0.0, field_mrad=0.0, truth=T)
+    d = S["data"]
+    np.save(tmp_path / "s.npy", d)
+    ds = fio.open_dataset(str(tmp_path / "s.npy"))
+    pos = fio.coarse_positions(shape, 3)
+    fr = np.array([d[p] for p in pos])
+    cal = calm.initial_calibration(fr)
+    calm.coarse_calibration(fr, pos, cal, distortion_order=3)
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry = best["B"]
+    cal.mrad_per_px = cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    calm.apply_interpolated(cal, shape)
+    g = ly.line_groups(shape, 0.0, 1.0, 1, min_patterns=1)
+    assert g.count == shape[0]
+    la = ly.average_patterns(ds, g, cal)
+    model = fm.DetectorModel(libs, cal)
+    fit = fm.PatternFitter(model, fm.FitOptions(mixture=True, t_grid_step_nm=1.0, fixed_uw=(0.0, 0.0),
+                                                feature_weight=10.0, refine_lattice=False))
+    res, reds = ly.fit_lines(la, fit)
+    assert np.all(np.abs(res.params[:, 0] - 10.0) < 1.0), res.params[:, 0]
+    assert np.all(res.params[:, 3:5] == 0)
+    assert np.all(np.isfinite(res.feature_data)) and np.all(np.abs(np.log(res.feature_model / res.feature_data)) < 0.3)
+    fit2 = fm.PatternFitter(model, fm.FitOptions(mixture=True, seed_uw=(-10, 0, 10), refine_lattice=False))
+    R = ly.fit_patterns_streaming(ds, cal, fit2, ly.line_prior(g, res), block=3)
+    assert R.done.all()
+    err_u = np.abs(R.params[..., 3] - T["u_pm"])
+    assert np.median(err_u) < 3.0, err_u
+
+
+def test_centred_library_matches_zone_library(libs):
+    """A library around a crystal tilt T (directions centred on -T) renders the same pattern as a zone-centred
+    library; the fitter's tilt bounds are centred on T."""
+    mat = cr.MATERIALS["BaTiO3"]
+    kw = dict(zone="[100]", energy_eV=60e3, step_mrad=0.5, g_max_inv_A=0.6, max_thickness_nm=6, u_pm=(0,), w_pm=(0,),
+              sampling=0.12, log=None)
+    T = (1.5, -1.0)
+    zone = ms.build_library(mat, radius_mrad=7.0, **kw)
+    cent = ms.build_library(mat, radius_mrad=5.0, k_centre_mrad=ms.library_centre_for_tilt(T), **kw)
+    S = syn.make_dataset(libs, scan_shape=(3, 3), det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0)
+    cal = calm.initial_calibration(S["data"].reshape(-1, 96, 96))
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry, cal.mrad_per_px = best["B"], cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    m = cal.measure(S["data"][0, 0])
+    out = []
+    for lib in (zone, cent):
+        model = fm.DetectorModel({"BaTiO3": lib}, cal)
+        red = fm.reduce_frame(S["data"][0, 0], m["c"], m["G"], model)
+        out.append(model.render(model.curves(5.0, 0.0, 0.0), red.geo, T))
+        if lib is cent:
+            assert np.allclose(model.limits()["tilt_centre"], T)
+            assert getattr(model, "n_outside", 0) == 0
+            model.window(red.geo, T, margin=0.0)
+            assert getattr(model, "n_outside", 0) == 0
+    assert np.abs(out[0] - out[1]).max() < 2e-3 * out[0].max()
+
+
+def test_binned_pipeline_with_monotonic_weights(libs, tmp_path):
+    """4 x 1 bins -> thickness/tilt (annealed weights) -> u, w of the bins -> single patterns."""
+    from fit4dstem import layers as ly, monotonic as mo
+    shape = (3, 8)
+    T = syn.truth_fields(shape, t_range_nm=(10.0, 10.0), amp_pm=12.0, tilt_amp_mrad=0.0)
+    T["u_pm"][:] = 10.0
+    T["w_pm"][:] = -8.0
+    S = syn.make_dataset(libs, scan_shape=shape, det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0, dose=4e5,
+                         descan_px=(0.0, 0.0), descan_quad_px=0.0, field_mrad=0.0, truth=T)
+    np.save(tmp_path / "s.npy", S["data"])
+    ds = fio.open_dataset(str(tmp_path / "s.npy"))
+    pos = fio.coarse_positions(shape, 3)
+    fr = np.array([S["data"][p] for p in pos])
+    cal = calm.initial_calibration(fr)
+    calm.coarse_calibration(fr, pos, cal, distortion_order=3)
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry = best["B"]
+    cal.mrad_per_px = cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    calm.apply_interpolated(cal, shape)
+    model = fm.DetectorModel(libs, cal)
+    fit = fm.PatternFitter(model, fm.FitOptions(mixture=True, refine_lattice=False, t_grid_step_nm=1.0))
+    g = ly.bin_groups(shape, None, (1, 4))
+    assert g.count == 6
+    k = np.linspace(-6, 6, 13)
+    gi = np.arange(len(model.hk))
+    rng = np.random.default_rng(1)
+    sc = rng.uniform(0, 1, (len(gi), 13, 13))
+    maps = mo.MonotonicityMaps(k, (0.0, 0.0), gi, model.g, sc, sc, sc, sc)
+    bins, R = mo.binned_pipeline(ds, cal, fit, g, maps, lambda y, x: [12.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+                                 lambda y, x: (np.full(6, np.nan), np.full(6, np.inf)), maps_uw=maps,
+                                 alphas_tt=(9.0, 0.0), alphas_uw=(30.0, 0.0), t_ladder=(-4, 4))
+    assert np.all(np.abs(bins["P_tt"][:, 0] - 10.0) < 1.0), bins["P_tt"][:, 0]
+    assert np.all(np.abs(bins["P"][:, 3] - 10.0) < 4.0), bins["P"][:, 3]
+    assert R.done.all() and R.params.shape[:2] == shape
+    assert np.median(np.abs(R.params[..., 3] - 10.0)) < 4.0 and np.median(np.abs(R.params[..., 4] + 8.0)) < 4.0

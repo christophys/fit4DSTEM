@@ -34,6 +34,8 @@ nexus = ["pynxtools>=0.16", "pynxtools-em>=0.4", "rosettasciio"]
 nomad = ["solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets", "pynxtools>=0.16", "pynxtools-em>=0.4", "nomad-measurements"]
 notebooks = ["jupyter", "voila", "nbformat"]
 gpu = ["cupy-cuda12x"]
+# Bloch-wave monotonicity analysis (fit4dstem.monotonic)
+bloch = ["abtem>=1.0.11"]
 dev = ["pytest"]
 
 [project.urls]

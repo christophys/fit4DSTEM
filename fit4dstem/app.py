@@ -26,6 +26,9 @@ from . import depth as dp
 from . import eln
 from . import fitting as fm
 from . import io as fio
+from . import layers as ly
+from . import monotonic as mo
+from . import constraints as cs
 from . import multislice as ms
 from . import nxem
 from . import plots
@@ -130,7 +133,13 @@ class App:
         self.libs = {}
         self.model = None
         self.result = None
+        self.result_fitter = None          # fitter (model, options) that produced self.result
         self.mapfitter = None
+        self.vimg = None                   # virtual image (total counts) of the specimen data
+        self.line_avg = None               # layers.LineAverages
+        self.line_result = None            # layers.LineResult
+        self.line_fitter = None
+        self.line_reds = {}
         self.coarse_frames = None
         self.coarse_meas = None
         self.zone_cands = []
@@ -975,6 +984,10 @@ class App:
         self.w_b_step = W.FloatText(value=0.5, description="direction step (mrad)", style=_S, layout=_LS())
         self.w_b_gmax = W.FloatText(value=1.2, description="g max (1/Å)", style=_S, layout=_LS())
         self.w_b_tmax = W.FloatText(value=50.0, description="max. thickness (nm)", style=_S, layout=_LS())
+        self.w_b_tmin = W.FloatText(value=0.0, description="min. thickness (nm)", style=_S, layout=_LS())
+        self.w_b_kc = W.Text(value="0, 0", description="tilt centre x, y (mrad)", style=_S, layout=_LS(),
+                             tooltip="crystal tilt around which the library is computed (e.g. from the line fits); "
+                                     "max. tilt is counted from here")
         self.w_b_uw = W.Text(value="-40, -25, -12, 0, 12, 25, 40", description="u, w grid (pm)", style=_S,
                              layout=_L())
         self.w_b_samp = W.FloatText(value=0.08, description="sampling (Å)", style=_S, layout=_LS())
@@ -993,7 +1006,8 @@ class App:
                                  "Debye–Waller factors; independent of the probe, focus and position). The "
                                  "direction radius is the convergence semi-angle + max. tilt + 1 mrad."),
                           W.HBox([self.w_b_mat, self.w_b_tilt]), W.HBox([self.w_b_step, self.w_b_gmax]),
-                          W.HBox([self.w_b_tmax, self.w_b_samp]), self.w_b_uw, W.HBox([self.w_b_abs, self.w_b_dev]),
+                          W.HBox([self.w_b_tmax, self.w_b_tmin]), W.HBox([self.w_b_kc, self.w_b_samp]),
+                          self.w_b_uw, W.HBox([self.w_b_abs, self.w_b_dev]),
                           W.HBox([self.w_b_survey, self.w_b_est, self.w_b_go])])
         acc_b = W.Accordion(children=[builder])
         acc_b.set_title(0, "build a library")
@@ -1010,6 +1024,10 @@ class App:
                                          layout=_LS())
         self.w_threads = W.BoundedIntText(value=1, min=1, max=64, description="threads", style=_S, layout=_LS())
         self.w_tstep = W.FloatText(value=2.0, description="seed thickness step (nm)", style=_S, layout=_LS())
+        self.w_fsw = W.FloatText(value=10.0, description="feature-size weight", style=_S, layout=_LS(),
+                                 tooltip="disc feature size (thin crystals: slowly varying discs, thick: fine detail) "
+                                         "as an additional figure of merit: cost x (1 + weight ln²(L_model/L_data)); "
+                                         "0 = off")
         self.w_trange = W.Text(value="", description="thickness range (nm)", placeholder="min, max (e.g. from EELS)",
                                style=_S, layout=_LS(),
                                tooltip="restricts the fitted crystal thickness; empty: range of the libraries")
@@ -1031,6 +1049,107 @@ class App:
         self.w_fit.on_click(lambda _: self._fit_map())
         self.w_fit_info = W.HTML()
         self.w_fit_img = self._img("900px")
+        # layers: average patterns along the layer lines
+        self.w_ly_angle = W.FloatText(value=0.0, description="layer angle (°)", style=_S, layout=_LS(),
+                                      tooltip="angle of the layer lines to the scan x axis (towards y)")
+        self.w_ly_find = W.Button(description="find layer angle", icon="compass", layout=W.Layout(width="180px"))
+        self.w_ly_find.on_click(lambda _: self._ly_find())
+        self.w_ly_width = W.FloatText(value=2.0, description="line width (scan px)", style=_S, layout=_LS())
+        self.w_ly_seg = W.BoundedIntText(value=6, min=1, max=64, description="segments per line", style=_S,
+                                         layout=_LS(), tooltip="cut every line into parts along the layers "
+                                                               "(e.g. when the tilt changes along the line)")
+        self.w_ly_avg = W.Button(description="1 average patterns per line", icon="bars",
+                                 layout=W.Layout(width="260px"))
+        self.w_ly_avg.on_click(lambda _: self._ly_average())
+        self.w_ly_fit = W.Button(description="2 fit thickness + tilt per line", icon="line-chart",
+                                 layout=W.Layout(width="260px"),
+                                 tooltip="Ti displacement fixed at 0 (libraries with one structure are enough)")
+        self.w_ly_fit.on_click(lambda _: self._ly_fit())
+        # constraints between patterns
+        self.w_dl_go = W.Button(description="diffuse map / dislocations", icon="bolt", layout=W.Layout(width="240px"),
+                                tooltip="ratio of the counts between the discs to the counts inside them; local "
+                                        "outliers (after removing the profile along the layers) = dislocations")
+        self.w_dl_go.on_click(lambda _: self._dislocations())
+        self.w_dl_z = W.FloatText(value=4.0, description="threshold (robust σ)", style=_S, layout=_LS())
+        self.w_dl_win = W.BoundedIntText(value=31, min=5, max=201, description="window (scan px)", style=_S,
+                                         layout=_LS())
+        self.w_cs_ramp = W.Checkbox(value=True, description="thickness: linear ramp, thinnest at the surface",
+                                    indent=False, layout=W.Layout(width="330px"))
+        self.w_cs_surface = W.Dropdown(options=[("surface: auto (more counts = thinner)", 0),
+                                                ("surface: small s (top of the stack)", 1),
+                                                ("surface: large s (bottom)", -1)], value=0, layout=_LS())
+        self.w_cs_inc = W.FloatText(value=10.0, description="min. thickness increase (%)", style=_S, layout=_LS(),
+                                    tooltip="from the surface to the far side of the field (e.g. 40 % for EELS "
+                                            "t/lambda 0.8 -> 1.1); selects among ramp families of similar quality")
+        self.w_cs_tilt = W.Checkbox(value=True, description="tilt: cubic spline field, jumps only at dislocations",
+                                    indent=False, layout=W.Layout(width="360px"))
+        self.w_cs_knots = W.BoundedIntText(value=6, min=4, max=16, description="control points per axis", style=_S,
+                                           layout=_LS())
+        self.w_cs_w = W.FloatText(value=0.2, description="constraint weight", style=_S, layout=_LS(),
+                                  tooltip="cost x (1 + weight sum((p - p_ref)/sigma)^2)")
+        self.w_cs_st = W.FloatText(value=4.0, description="σ thickness (nm)", style=_S, layout=_LS())
+        self.w_cs_sa = W.FloatText(value=0.5, description="σ tilt (mrad)", style=_S, layout=_LS())
+        self.ramp = None
+        self.tilt_field = None
+        self.disloc = None
+        self.w_ly_smooth = W.Checkbox(value=False, description="smooth thickness + tilt across neighbouring lines",
+                                      indent=False, layout=W.Layout(width="360px"),
+                                      tooltip="re-fit every line with a penalty towards the running median of its "
+                                              "neighbours (15 lines; 5 nm, 1 mrad): removes isolated jumps between "
+                                              "nearly equivalent minima")
+        self.w_ly_lib = W.Button(description="3 library around the line results", icon="cogs",
+                                 layout=W.Layout(width="260px"),
+                                 tooltip="sets tilt centre, max. tilt and thickness range of the library builder")
+        self.w_ly_lib.on_click(lambda _: self._ly_library())
+        self.w_ly_all = W.Button(description="4 fit all patterns of the lines (with u, w)", icon="play",
+                                 button_style="warning", layout=W.Layout(width="320px"),
+                                 tooltip="every pattern (no binning) of the ROI, starting from the fit of its line")
+        self.w_ly_all.on_click(lambda _: self._ly_fit_all())
+        # monotonic pixels first: Bloch-wave analysis, binned fits
+        self.w_mo_tmax = W.FloatText(value=150.0, description="Bloch: max. thickness (nm)", style=_S, layout=_LS())
+        self.w_mo_n = W.BoundedIntText(value=35, min=5, max=200, description="strongest discs", style=_S,
+                                       layout=_LS())
+        self.w_mo_go = W.Button(description="5 monotonicity analysis (abTEM Bloch waves)", icon="sort-amount-asc",
+                                layout=W.Layout(width="340px"),
+                                tooltip="which pixels (g, excitation error) determine thickness and tilt without "
+                                        "nearby local minima; BaTiO3, around the line results")
+        self.w_mo_go.on_click(lambda _: self._mono_analyse())
+        self.w_mo_bins = W.Text(value="4, 1", description="bins (horizontal, vertical)", style=_S, layout=_LS())
+        self.w_mo_purity = W.Checkbox(value=True, description="pure SrTiO3 / BaTiO3 layers (mixtures only at the "
+                                                              "interfaces)", indent=False,
+                                      layout=W.Layout(width="420px"))
+        self.w_mo_sf = W.FloatText(value=0.15, description="σ f", style=_S, layout=W.Layout(width="200px"))
+        self.w_mo_dissolve = W.Checkbox(value=True, description="dissolve the bins at the end", indent=False)
+        self.w_mo_run = W.Button(description="6 binned fit, monotonic pixels first", icon="play",
+                                 button_style="warning", layout=W.Layout(width="320px"),
+                                 tooltip="bins -> thickness + tilt (weights annealed to equal) -> Ti displacement "
+                                         "monotonicity -> u, w of the bins -> every single pattern")
+        self.w_mo_run.on_click(lambda _: self._mono_binned())
+        self.mono_maps = None
+        self.mono_bins = None
+        self.layer_period_px = None
+        self.w_ly_info = W.HTML()
+        self.w_ly_img = self._img("900px")
+        # visual comparison of data and fitted model
+        self.w_cmp_src = W.Dropdown(options=[("pattern of the map", "map"), ("line sum", "line")], value="map",
+                                    description="compare", style=_S, layout=_LS())
+        self.w_cmp_a = W.BoundedIntText(value=0, min=0, max=100000, description="map y / line", style=_S,
+                                        layout=_LS())
+        self.w_cmp_b = W.BoundedIntText(value=0, min=0, max=100000, description="map x", style=_S, layout=_LS())
+        self.w_cmp_full = W.Checkbox(value=False, description="whole pattern", indent=False)
+        self.w_cmp_go = W.Button(description="show", icon="eye", layout=W.Layout(width="100px"))
+        self.w_cmp_go.on_click(lambda _: self._compare())
+        self.w_cmp_dn = W.BoundedIntText(value=3, min=2, max=6, description="depth layers", style=_S,
+                                         layout=W.Layout(width="200px"))
+        self.w_cmp_depth = W.Button(description="fit Ti displacement per depth layer", icon="align-justify",
+                                    layout=W.Layout(width="300px"),
+                                    tooltip="this pattern only (a few minutes): thickness and tilt of its fit, "
+                                            "one (u, w) per depth layer, multislice computed for its directions")
+        self.w_cmp_depth.on_click(lambda _: self._compare_depth())
+        for w in (self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full):
+            w.observe(lambda ch: self._compare(quiet=True), names="value")
+        self.w_cmp_info = W.HTML()
+        self.w_cmp_img = self._img("900px")
         # display
         self.w_sm = W.FloatSlider(value=0.0, min=0, max=5, step=0.25, description="smoothing sigma (px)",
                                   style=_S, layout=W.Layout(width="420px"), continuous_update=False)
@@ -1067,6 +1186,34 @@ class App:
                                    "minutes per region; GPU recommended). Correlations show what is determined."),
                             W.HBox([self.w_d_n, self.w_d_free, self.w_d_reg]),
                             W.HBox([self.w_d_roi, self.w_d_block]), self.w_d_go, self.w_d_info, self.w_d_img])
+        layers_box = W.VBox([
+            W.HTML("In a superlattice cross-section, the patterns along a line parallel to the layers share the "
+                   "same position in the layer stack. Their sum is fitted first (thickness, tilt, SrTiO3 fraction; "
+                   "Ti displacement fixed at 0), then a library around these results is built and every pattern "
+                   "is fitted starting from its line."),
+            W.HBox([self.w_ly_angle, self.w_ly_find]), W.HBox([self.w_ly_width, self.w_ly_seg]),
+            W.HTML("<b>Constraints</b> (prefer the local minima consistent with a thickness ramp and a smooth tilt "
+                   "field; the Ti displacement is fitted only for single patterns, step 4)"),
+            W.HBox([self.w_dl_go, self.w_dl_z, self.w_dl_win]),
+            W.HBox([self.w_cs_ramp, self.w_cs_surface, self.w_cs_inc]),
+            W.HBox([self.w_cs_tilt, self.w_cs_knots]), W.HBox([self.w_cs_w, self.w_cs_st, self.w_cs_sa]),
+            W.HBox([self.w_ly_avg, self.w_ly_fit, self.w_ly_smooth]), W.HBox([self.w_ly_lib, self.w_ly_all]),
+            W.HTML("<b>Monotonic pixels first</b> (pixels whose intensity changes monotonically with thickness / "
+                   "tilt / Ti displacement get higher weights, annealed to equal weights as chi2 improves; "
+                   "fits start on binned scan positions)"),
+            W.HBox([self.w_mo_tmax, self.w_mo_n, self.w_mo_go]),
+            W.HBox([self.w_mo_bins, self.w_mo_purity, self.w_mo_sf]), W.HBox([self.w_mo_dissolve, self.w_mo_run]),
+            self.w_ly_info,
+            self.w_ly_img])
+        acc_l = W.Accordion(children=[layers_box])
+        acc_l.set_title(0, "layers: average patterns per line, fit per line")
+        acc_l.selected_index = None
+        cmp_box = W.VBox([W.HBox([self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full, self.w_cmp_go]),
+                          W.HBox([self.w_cmp_dn, self.w_cmp_depth]),
+                          self.w_cmp_info, self.w_cmp_img])
+        acc_c = W.Accordion(children=[cmp_box])
+        acc_c.set_title(0, "compare data and fitted model (any pattern of the map, any line sum)")
+        acc_c.selected_index = None
         acc_d = W.Accordion(children=[depth_box])
         acc_d.set_title(0, "depth-resolved Ti displacement (slab model)")
         acc_d.selected_index = None
@@ -1085,15 +1232,15 @@ class App:
             self.w_lib["SrTiO3"], W.HBox([self.w_lib_load]), self.w_lib_info, store_box, acc_b,
             W.HTML("<b>Fit</b> (thickness, tilt, Ti displacement u (in-plane) and w (growth), SrTiO3 fraction)"),
             W.HBox([self.w_mix, self.w_refl]), W.HBox([self.w_sbin, self.w_roi]),
-            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]), W.HBox([self.w_trange]),
+            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]), W.HBox([self.w_trange, self.w_fsw]),
             W.HTML("<small>Recommended order: test fit → refine disc radius/edge (if no vacuum reference) → "
                    "refine distortion → full pass (tab 2) → fit map.</small>"),
             W.HBox([self.w_test_y, self.w_test_x, self.w_test]), W.HBox([self.w_ap, self.w_dm, self.w_fit]),
             self.w_fit_info,
-            self.w_fit_img,
+            self.w_fit_img, acc_l,
             W.HTML("<b>Maps</b>"), W.HBox([self.w_show, self.w_arrows]), W.HBox([self.w_sm, self.w_sm_mode,
                                                                                 self.w_sm_w]),
-            self.w_maps, acc_d])
+            self.w_maps, acc_c, acc_d])
 
     # ------------------------------------------------------------------ libraries: where
     @staticmethod
@@ -1377,11 +1524,14 @@ class App:
     def _lib_params(self):
         uw = [float(v) for v in self.w_b_uw.value.replace(";", ",").split(",") if v.strip()]
         radius = self.w_alpha.value + self.w_b_tilt.value + 1.0
+        tc = [float(v) for v in self.w_b_kc.value.replace(";", ",").split(",") if v.strip()] or [0.0, 0.0]
+        kc = ms.library_centre_for_tilt(tc[:2])           # crystal tilt centre -> centre of the directions
         return dict(material=self._materials()[self.w_b_mat.value], zone=self.w_zone.value,
                     energy_eV=self.w_E.value * 1e3, radius_mrad=radius, step_mrad=self.w_b_step.value,
                     g_max_inv_A=self.w_b_gmax.value, max_thickness_nm=self.w_b_tmax.value, u_pm=tuple(uw),
                     w_pm=tuple(uw), sampling=self.w_b_samp.value, absorption=self.w_b_abs.value,
-                    device=self.w_b_dev.value)
+                    device=self.w_b_dev.value, k_centre_mrad=(kc[0], kc[1]),
+                    min_thickness_nm=max(0.0, self.w_b_tmin.value))
 
     def _lib_estimate(self):
         p = self._lib_params()
@@ -1479,7 +1629,14 @@ class App:
     def _lib_build(self):
         p = self._lib_params()
         name = (f"lib_{p['material'].name}_{p['zone'].strip('[]')}_{p['energy_eV'] / 1e3:.0f}kV_"
-                f"{p['radius_mrad']:.1f}mrad.h5")
+                f"{p['radius_mrad']:.1f}mrad")
+        if any(p["k_centre_mrad"]):
+            name += f"_tilt{-p['k_centre_mrad'][0]:+.1f}{-p['k_centre_mrad'][1]:+.1f}"
+        if p["min_thickness_nm"] > 0 or p["max_thickness_nm"] != 50:
+            name += f"_{p['min_thickness_nm']:.0f}-{p['max_thickness_nm']:.0f}nm"
+        if len(p["u_pm"]) == 1 and len(p["w_pm"]) == 1:
+            name += "_tt"
+        name += ".h5"
         if not (self.w_st_dir.value or self.w_st_nomad.value or self.w_st_dl.value):
             self.log("note: no place to store the library is ticked: it is kept in this session only")
 
@@ -1504,7 +1661,8 @@ class App:
                 raise ValueError("thickness range: two numbers 'min, max' (nm)")
             tr = (v[0], v[1])
         return fm.FitOptions(mixture=self.w_mix.value and len(self.libs) > 1, gain=self.w_gain.value,
-                             refine_lattice=self.w_refl.value, t_grid_step_nm=self.w_tstep.value, t_range=tr)
+                             refine_lattice=self.w_refl.value, t_grid_step_nm=self.w_tstep.value, t_range=tr,
+                             feature_weight=max(0.0, float(self.w_fsw.value or 0)))
 
     def _make_model(self):
         if not self.libs:
@@ -1632,6 +1790,7 @@ class App:
                               progress=self.job.progress, log=self.log, stop=self.job.stopped,
                               n_threads=self.w_threads.value)
             self.mapfitter = mf
+            self.result_fitter = mf.fitter
             mf.load()
             seeds = fm.seed_grid(mf.shape, self.w_seeds.value)
             self.result = mf.run(seeds, refine_passes=self.w_passes.value)
@@ -1751,6 +1910,453 @@ class App:
                                        quiver=quiv if mode == "polar" else None)
 
     # ------------------------------------------------------------------ depth
+    # ------------------------------------------------------------------ layers
+    def _virtual(self):
+        """Total counts of every pattern (from the full pass of tab 2, else read once)."""
+        cal = self.cal
+        if cal is not None and cal.counts_map is not None and cal.counts_map.shape == tuple(self.ds.scan_shape):
+            return cal.counts_map
+        if self.vimg is None or self.vimg.shape != tuple(self.ds.scan_shape):
+            self.vimg = ly.virtual_image(self.ds, progress=self.job.progress, stop=self.job.stopped)
+        return self.vimg
+
+    def _ly_find(self):
+        if not self._need("ds"):
+            return
+
+        def work():
+            img = self._virtual()
+            roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+            sub = img if roi is None else img[roi[0]:roi[1], roi[2]:roi[3]]
+            ang, per, con = ly.layer_orientation(sub)
+            self.layer_period_px = float(per)
+            self.w_ly_angle.value = round(ang, 3)
+            self.log(f"layers: lines at {ang:.2f}° to the scan x axis, period {per:.1f} scan px "
+                     f"({per * self.w_step.value:.2f} nm), profile contrast {con:.2f}")
+            g = ly.line_groups(img.shape, ang, self.w_ly_width.value, 1, roi)
+            prof = np.array([img[g.index == k].mean() for k in range(g.count)])
+            self.w_ly_img.value = plots.profile(g.s * self.w_step.value, [prof], ["total counts"],
+                                                xlabel="position across the layers (nm)", ylabel="counts",
+                                                title=f"virtual image along the layer lines ({ang:.2f}°)")
+        self.job.run(work)
+
+    def _ly_average(self):
+        if not self._need("cal"):
+            return
+
+        def work():
+            if self.cal.centre_map is None:
+                calm.apply_interpolated(self.cal, self.ds.scan_shape)
+            roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+            g = ly.line_groups(self.ds.scan_shape, self.w_ly_angle.value, self.w_ly_width.value,
+                               self.w_ly_seg.value, roi)
+            self.line_avg = ly.average_patterns(self.ds, g, self.cal, progress=self.job.progress,
+                                                stop=self.job.stopped)
+            self.line_result, self.line_reds = None, {}
+            la = self.line_avg
+            self.w_ly_info.value = (f"<small>{g.count} line sums ({int(g.n.min())}-{int(g.n.max())} patterns each; "
+                                    f"beam position spread up to {np.nanmax(la.spread_px):.2f} px"
+                                    f"{', aligned' if la.info['aligned'] else ''})</small>")
+            self.w_cmp_src.value = "line"
+            self.log(f"averaged the patterns of {g.count} lines at {g.angle_deg:.2f}°")
+        self.job.run(work)
+
+    def _ly_fit(self):
+        if self.line_avg is None:
+            self.log("average the patterns per line first")
+            return
+
+        def work():
+            model = self._make_model()
+            opt = self._options()
+            opt.fixed_uw = (float(np.clip(0.0, model.limits()["u"][0], model.limits()["u"][1])),
+                            float(np.clip(0.0, model.limits()["w"][0], model.limits()["w"][1])))
+            opt.refine_lattice = False
+            fit = fm.PatternFitter(model, opt)
+            self.line_fitter = fit
+            res, reds = ly.fit_lines(self.line_avg, fit, progress=self.job.progress, stop=self.job.stopped,
+                                     log=self.log)
+            if self.w_ly_smooth.value:
+                res = ly.smooth_lines(self.line_avg, fit, res, reds, progress=self.job.progress,
+                                      stop=self.job.stopped, log=self.log)
+            self.line_result, self.line_reds = res, reds
+            if self.w_cs_ramp.value or self.w_cs_tilt.value:
+                res = self._constrain_lines(fit, res, reds)
+                self.line_result = res
+            self._ly_show()
+            self._check_tilt_limit(res.params[:, 1:3])
+        self.job.run(work)
+
+    def _constrain_lines(self, fit, res, reds):
+        """Thickness ramp (consistent with the local minima of every 3rd line) and tilt field (cubic spline,
+        separate regions between dislocations); the lines are re-fitted with penalties towards them."""
+        g = self.line_avg.groups
+        step = self.w_step.value
+        nb = cs.group_neighbours(g)
+        ref = np.full_like(res.params, np.nan)
+        sig = np.full(res.params.shape[1], np.inf)
+        if self.w_cs_ramp.value:
+            side = self.w_cs_surface.value
+            if side == 0:
+                img = self._virtual()
+                cnt = np.array([img[g.index == i].mean() for i in range(g.count)])
+                side = cs.surface_side(g, cnt)
+            L = fit.lim["t"]
+            tg = np.arange(max(L[0], 5.0), L[1] + 1e-9, 5.0)
+            sub = np.nonzero(g.line % 3 == 0)[0]
+            idx, C, _ = cs.thickness_profiles(reds, fit, res, tg, subset=sub, progress=self.job.progress,
+                                              stop=self.job.stopped, log=self.log)
+            self.ramp = cs.fit_ramp(g.s[idx], g.p[idx], tg, C, side, step,
+                                    min_increase=max(0.0, self.w_cs_inc.value / 100.0))
+            r = self.ramp
+            self.w_ly_img.value = plots.ramp_landscape(r)
+            self.log(f"thickness ramp: t = {r.a:.1f} nm + {r.b:.3f} x depth + {r.c:.3f} x along the layers "
+                     f"(surface at {'small' if side > 0 else 'large'} s; mean excess cost {r.score:.3f})")
+            ref[:, 0] = r(g.s, g.p)
+            sig[0] = self.w_cs_st.value
+            res = cs.refit_with_priors(reds, fit, res, ref, sig, weight=self.w_cs_w.value, neighbours=nb,
+                                       progress=self.job.progress, stop=self.job.stopped, log=self.log)
+        if self.w_cs_tilt.value:
+            disl = self.disloc if self.disloc is not None and self.disloc.shape == tuple(self.ds.scan_shape) \
+                else np.zeros(self.ds.scan_shape, bool)
+            for it in range(2):
+                cy = np.round(g.cy).astype(int)
+                cx = np.round(g.cx).astype(int)
+                ok = np.isfinite(res.params).all(1) & ~disl[cy, cx]
+                self.tilt_field = cs.TiltField(self.ds.scan_shape, self.w_cs_knots.value).fit(
+                    g.cy[ok], g.cx[ok], res.params[ok, 1:3], weights=np.sqrt(g.n[ok]), dislocations=disl)
+                ref[:, 1:3] = self.tilt_field(g.cy, g.cx)
+                sig[1:3] = self.w_cs_sa.value
+                self.log(f"tilt field ({self.w_cs_knots.value} x {self.w_cs_knots.value}, {len(self.tilt_field.coef)} "
+                         f"region(s)): rms deviation of the lines "
+                         f"{np.mean(list(self.tilt_field.rms.values()) or [np.nan]):.2f} mrad")
+                res = cs.refit_with_priors(reds, fit, res, ref, sig, weight=self.w_cs_w.value, neighbours=nb,
+                                           progress=self.job.progress, stop=self.job.stopped, log=self.log)
+        res.info["reference"] = ref
+        return res
+
+    def _dislocations(self):
+        if not self._need("cal"):
+            return
+
+        def work():
+            if self.cal.centre_map is None:
+                calm.apply_interpolated(self.cal, self.ds.scan_shape)
+            if getattr(self, "diffuse", None) is None or self.diffuse.shape != tuple(self.ds.scan_shape):
+                self.diffuse = cs.diffuse_map(self.ds, self.cal, progress=self.job.progress, stop=self.job.stopped)
+            img = self._virtual()
+            vac = img > 0.85 * np.percentile(img, 99)
+            self.disloc = cs.find_dislocations(self.diffuse, size=self.w_dl_win.value, z=self.w_dl_z.value,
+                                               exclude=vac, layer_angle_deg=self.w_ly_angle.value)
+            R = cs.remove_layer_profile(self.diffuse, self.w_ly_angle.value, vac)
+            self.w_ly_img.value = plots.dislocation_map(self.diffuse, R, self.disloc, img)
+            self.log(f"dislocation candidates: {100 * self.disloc.mean():.1f} % of the patterns (threshold "
+                     f"{self.w_dl_z.value} σ, window {self.w_dl_win.value} px)")
+        self.job.run(work)
+
+    def _ly_show(self):
+        la, res = self.line_avg, self.line_result
+        if la is None or res is None:
+            return
+        g = la.groups
+        self.w_ly_img.value = plots.line_profiles(
+            g.s * self.w_step.value, res.params, res.names, chi2=res.chi2,
+            feature=(res.feature_data, res.feature_model), seg=g.seg, reference=res.info.get("reference"),
+            title=f"line sums at {g.angle_deg:.2f}° (Ti displacement fixed; dashed: thickness ramp / tilt field)")
+        P = res.params
+        ok = np.isfinite(P).all(1)
+        self.w_ly_info.value = (f"<small>{ok.sum()} lines: thickness {np.nanmin(P[:, 0]):.1f}-{np.nanmax(P[:, 0]):.1f}"
+                                f" nm, tilt x {np.nanmin(P[:, 1]):.1f}..{np.nanmax(P[:, 1]):.1f}, tilt y "
+                                f"{np.nanmin(P[:, 2]):.1f}..{np.nanmax(P[:, 2]):.1f} mrad, median reduced chi2 "
+                                f"{np.nanmedian(res.chi2):.1f}</small>")
+
+    def _ly_library(self):
+        if self.line_result is None:
+            self.log("fit the line sums first")
+            return
+        q = ly.local_library_parameters(self.line_result, self.w_alpha.value)
+        if self.ramp is not None:                        # thickness range of the ramp over the scan (+- 2 sigma)
+            from .layers import _coords
+            sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+            tt = self.ramp(sc, pc)
+            q["min_thickness_nm"] = round(max(0.0, float(np.nanmin(tt)) - 2 * self.w_cs_st.value), 1)
+            q["max_thickness_nm"] = round(float(np.nanmax(tt)) + 2 * self.w_cs_st.value, 1)
+        self.w_b_kc.value = f"{q['k_centre_mrad'][0]:.2f}, {q['k_centre_mrad'][1]:.2f}"
+        self.w_b_tilt.value = q["max_tilt_mrad"]
+        self.w_b_tmin.value = q["min_thickness_nm"]
+        self.w_b_tmax.value = q["max_thickness_nm"]
+        self.log(f"library builder set from the line fits: tilt centre {q['k_centre_mrad']} mrad, max. tilt "
+                 f"{q['max_tilt_mrad']} mrad around it (radius {q['radius_mrad']} mrad), thickness "
+                 f"{q['min_thickness_nm']}-{q['max_thickness_nm']} nm; choose the u, w grid and build both "
+                 f"materials, then load them and run step 4")
+
+    def _ly_fit_all(self):
+        if self.line_result is None or self.line_avg is None:
+            self.log("fit the line sums first (steps 1, 2)")
+            return
+
+        def work():
+            model = self._make_model()
+            opt = self._options()
+            fit = fm.PatternFitter(model, opt)
+            L = model.limits()
+            prior0 = ly.line_prior(self.line_avg.groups, self.line_result)
+
+            def prior(iy, ix):
+                out = []
+                for p in prior0(iy, ix):
+                    p = np.array(p, float)
+                    p[1] = np.clip(p[1], L["tilt_centre"][0] - L["tilt"], L["tilt_centre"][0] + L["tilt"])
+                    p[2] = np.clip(p[2], L["tilt_centre"][1] - L["tilt"], L["tilt_centre"][1] + L["tilt"])
+                    p[0] = np.clip(p[0], L["t"][0], L["t"][1])
+                    for u, w in ((0.0, 0.0), (15.0, 15.0), (-15.0, -15.0)):
+                        q = p.copy()
+                        q[3], q[4] = np.clip(u, *L["u"]), np.clip(w, *L["w"])
+                        out.append(q)
+                return out
+            roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+            reference = None
+            if self.ramp is not None or self.tilt_field is not None:
+                from .layers import _coords
+                sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+                npar = fit.nparam
+
+                def reference(iy, ix):
+                    ref = np.full(npar, np.nan)
+                    sig = np.full(npar, np.inf)
+                    if self.ramp is not None:
+                        ref[0], sig[0] = self.ramp(sc[iy, ix], pc[iy, ix]), self.w_cs_st.value
+                    if self.tilt_field is not None:
+                        tt = self.tilt_field(iy, ix)[0]
+                        if np.isfinite(tt).all():
+                            ref[1:3], sig[1:3] = tt, self.w_cs_sa.value
+                    return ref, sig
+            self.result = ly.fit_patterns_streaming(self.ds, self.cal, fit, prior, roi=roi,
+                                                    n_threads=self.w_threads.value, progress=self.job.progress,
+                                                    stop=self.job.stopped, log=self.log, reference=reference,
+                                                    prior_weight=self.w_cs_w.value)
+            if getattr(fit.model, "n_outside", 0):
+                self.log(f"⚠ {fit.model.n_outside} patterns needed directions outside the libraries (clamped): "
+                         f"build libraries around the right tilt centre with a larger max. tilt")
+            self.result_fitter = fit
+            self.mapfitter = None
+            self._check_tilt_limit(self.result.params[..., 1:3])
+            if self.descan is not None:
+                self._update_deflection()
+            self._compute_strain()
+            self._show_maps()
+        self.job.run(work)
+
+    # ------------------------------------------------------------------ monotonic pixels first
+    def _mono_context(self):
+        if self.line_result is None or self.line_avg is None:
+            raise ValueError("fit the line sums first (steps 1, 2)")
+        roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+        g = self.line_avg.groups
+        sel = np.isfinite(self.line_result.params).all(1)
+        if roi is not None:
+            y0, y1, x0, x1 = roi
+            ids = np.unique(g.index[y0:y1, x0:x1])
+            inside = np.zeros(len(sel), bool)
+            inside[ids[ids >= 0]] = True
+            sel &= inside
+        if not sel.any():
+            raise ValueError("no fitted line sums inside the region")
+        return roi, sel
+
+    def _mono_analyse(self):
+        def work():
+            roi, sel = self._mono_context()
+            model = self._make_model()
+            P = self.line_result.params[sel]
+            la = self.line_avg
+            tot = la.sums[sel].sum(0)
+            red = fm.reduce_frame(tot, la.centre[sel].mean(0), la.lattice[sel].mean(0), model)
+            gi = mo.strongest_discs(red, model, self.w_mo_n.value)
+            tc = np.nanmedian(P[:, 1:3], 0)
+            spread = float(np.nanmax(np.hypot(*(P[:, 1:3] - tc).T)))
+            alpha = self.cal.radius_px * self.cal.mrad_per_px
+            radius = alpha + 1.0 + spread + 3.0
+            t_fit = float(np.nanmedian(P[:, 0]))
+            self.log(f"monotonicity: {len(gi)} discs, crystal tilt {tc[0]:.2f}, {tc[1]:.2f} mrad, directions within "
+                     f"{radius:.1f} mrad, thickness 0-{self.w_mo_tmax.value:.0f} nm (score around {t_fit:.0f} nm)")
+            self.mono_maps = mo.analyse(cr.MATERIALS["BaTiO3"], "[100]", self.w_E.value * 1e3, model, gi, tc, radius,
+                                        t_range=(0.0, self.w_mo_tmax.value), t_fit=t_fit, step_mrad=0.6,
+                                        keep_curves=True, progress=self.job.progress, stop=self.job.stopped,
+                                        log=self.log)
+            m = self.mono_maps
+            k = m.k_axis
+            KX, KY = np.meshgrid(k, k, indexing="ij")
+            disc = KX ** 2 + KY ** 2 <= alpha ** 2
+            rows = sorted(((tuple(int(v) for v in model.hk[i]), np.nanmean(m.thickness[n][disc]),
+                            np.nanmean(m.tilt[n][disc])) for n, i in enumerate(gi)), key=lambda r: -r[1])
+            self.w_ly_info.value = ("<b>Most monotonic discs</b> (score 0-1 over the disc; thickness / tilt): " +
+                                    ", ".join(f"({a},{b}) {x:.2f}/{y:.2f}" for (a, b), x, y in rows[:10]))
+        self.job.run(work)
+
+    def _mono_binned(self):
+        def work():
+            if self.mono_maps is None:
+                raise ValueError("run the monotonicity analysis first (step 5)")
+            roi, sel = self._mono_context()
+            v = [int(float(a)) for a in self.w_mo_bins.value.replace(";", ",").split(",")]
+            bx, by = (v + [1])[:2]
+            groups = ly.bin_groups(self.ds.scan_shape, roi, (by, bx))
+            model = self._make_model()
+            fit = fm.PatternFitter(model, self._options())
+            npar = fit.nparam
+            prior0 = ly.line_prior(self.line_avg.groups, self.line_result)
+            from .layers import _coords
+            sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+            step = self.w_step.value
+            lm = None
+            if self.w_mo_purity.value and npar == 6:
+                g = self.line_avg.groups
+                ok = np.isfinite(self.line_result.params[:, 5])
+                lines = np.unique(g.line[ok])
+                s_l = np.array([g.s[ok & (g.line == q)].mean() for q in lines]) * step
+                f_l = np.array([np.nanmedian(self.line_result.params[ok & (g.line == q), 5]) for q in lines])
+                if self.layer_period_px:
+                    period = self.layer_period_px * step
+                else:
+                    period = self._layer_period_nm(s_l, f_l)
+                    self.log(f"layer period from the SrTiO3 fraction: {period:.2f} nm (use 'find layer angle' "
+                             f"for the period from the image)")
+                m0 = cs.fit_layer_model(s_l, f_l, period)
+                lm = cs.LayerModel(m0.period_nm, m0.duty, m0.phase_nm, m0.blur_nm, 0.0, 1.0)
+                self.log(f"layer model: period {m0.period_nm:.2f} nm, SrTiO3 share {m0.duty:.2f}, interface blur "
+                         f"{m0.blur_nm:.2f} nm (reference for f: pure layers)")
+
+            def start_of(y, x):
+                iy, ix = int(round(y)), int(round(x))
+                st_ = prior0(iy, ix)
+                if st_:
+                    return st_[0]
+                ref, _ = reference_of(y, x)
+                return np.nan_to_num(ref, nan=0.0)
+
+            def reference_of(y, x):
+                iy, ix = int(round(y)), int(round(x))
+                ref = np.full(npar, np.nan)
+                sig = np.full(npar, np.inf)
+                if self.ramp is not None:
+                    ref[0], sig[0] = self.ramp(sc[iy, ix], pc[iy, ix]), self.w_cs_st.value
+                if self.tilt_field is not None:
+                    tt = self.tilt_field(iy, ix)[0]
+                    if np.isfinite(tt).all():
+                        ref[1:3], sig[1:3] = tt, self.w_cs_sa.value
+                if lm is not None:
+                    ref[5], sig[5] = float(lm(sc[iy, ix] * step)), self.w_mo_sf.value
+                return ref, sig
+            bins, R = mo.binned_pipeline(self.ds, self.cal, fit, groups, self.mono_maps, start_of, reference_of,
+                                         material=cr.MATERIALS["BaTiO3"], energy_eV=self.w_E.value * 1e3,
+                                         dissolve=self.w_mo_dissolve.value, prior_weight=self.w_cs_w.value,
+                                         progress=self.job.progress, stop=self.job.stopped, log=self.log)
+            self.mono_bins = bins
+            if R is not None:
+                self.result = R
+                self.result_fitter = fit
+                self.mapfitter = None
+                self._compute_strain()
+                self._show_maps()
+        self.job.run(work)
+
+    @staticmethod
+    def _layer_period_nm(s_nm, f):
+        """Period of the SrTiO3 fraction across the layers (strongest Fourier component)."""
+        o = np.argsort(s_nm)
+        s_nm, f = s_nm[o], np.nan_to_num(f[o] - np.nanmean(f))
+        ds_ = np.median(np.diff(s_nm))
+        F = np.abs(np.fft.rfft(f, 8 * len(f)))
+        q = np.fft.rfftfreq(8 * len(f), ds_)
+        F[q < 1.0 / (0.5 * (s_nm[-1] - s_nm[0]))] = 0
+        F[q > 1.0 / (2.5 * ds_)] = 0
+        F *= np.sqrt(np.maximum(q, 0))                  # whiten: slow thickness-related trends dominate otherwise
+        return float(1.0 / q[np.argmax(F)])
+
+    # ------------------------------------------------------------------ data vs model
+    def _compare(self, quiet=False):
+        try:
+            if self.w_cmp_src.value == "line":
+                la, res, fit = self.line_avg, self.line_result, self.line_fitter
+                if la is None or res is None or fit is None:
+                    raise ValueError("fit the line sums first")
+                g = int(np.clip(self.w_cmp_a.value, 0, la.groups.count - 1))
+                red = self.line_reds.get(g)
+                if red is None:
+                    red = fm.reduce_frame(la.sums[g], la.centre[g], la.lattice[g], fit.model, fit.opt.gain)
+                    self.line_reds[g] = red
+                frame_shape = la.sums[g].shape
+                p = res.params[g]
+                where = (f"line {g} ({la.groups.s[g] * self.w_step.value:.2f} nm across the layers, segment "
+                         f"{la.groups.seg[g] + 1}, {la.groups.n[g]} patterns)")
+            else:
+                red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
+                frame_shape = tuple(self.ds.det_shape)
+                where = f"map pixel ({iy}, {ix}) = scan ({ys}, {xs})" + (f", {b}x{b} binned" if b > 1 else "")
+            M, sc, bg = fit.predict(red, p)
+            chi, Ld, Lm = fit.chi2(red, p)
+            dat = np.zeros(int(np.prod(frame_shape)))
+            mod = np.zeros_like(dat)
+            dat[red.geo.pix] = red.y
+            mod[red.geo.pix] = M
+            dat, mod = dat.reshape(frame_shape), mod.reshape(frame_shape)
+            names = fm.PARAMS[:len(p)]
+            txt = ", ".join(f"{n} {v:.2f}" for n, v in zip(names, p))
+            title = f"{where}: reduced chi2 {chi:.1f}, feature size data {Ld:.2f} / model {Lm:.2f} px"
+            if self.w_cmp_full.value:
+                self.w_cmp_img.value = plots.compare(dat, mod, title=title)
+            else:
+                self.w_cmp_img.value = plots.compare_detail(dat, mod, red.c if red.c is not None else
+                                                            self.cal.centre0, title=title)
+            self.w_cmp_info.value = f"<small>{html.escape(txt)}; background {100 * (bg * red.B).sum() / max(red.y.sum(), 1):.0f} % of the disc counts</small>"
+        except Exception as e:  # noqa: BLE001
+            if not quiet:
+                self.w_cmp_info.value = _html_ok(html.escape(str(e)), False)
+
+    def _cmp_pattern(self):
+        """(reduced pattern, parameters, fitter, description) of the map pattern chosen in the viewer."""
+        R, fit = self.result, self.result_fitter
+        if R is None or fit is None:
+            raise ValueError("fit a map first")
+        iy = int(np.clip(self.w_cmp_a.value, 0, R.shape[0] - 1))
+        ix = int(np.clip(self.w_cmp_b.value, 0, R.shape[1] - 1))
+        p = R.params[iy, ix]
+        if not np.isfinite(p).all():
+            raise ValueError(f"pattern ({iy}, {ix}) of the map is not fitted")
+        b = R.bin
+        y0, _, x0, _ = R.info.get("roi") or (0, 0, 0, 0)
+        ys, xs = y0 + iy * b, x0 + ix * b
+        frame = np.asarray(self.ds.rows(ys, ys + b, xs, xs + b), np.float32).sum((0, 1))
+        if R.centre is not None and np.isfinite(R.centre[iy, ix]).all():
+            c, G = R.centre[iy, ix], R.lattice[iy, ix]
+        else:
+            c = np.nanmean(self.cal.centre_map[ys:ys + b, xs:xs + b].reshape(-1, 2), 0)
+            G = np.nanmean(self.cal.G_map[ys:ys + b, xs:xs + b].reshape(-1, 2, 2), 0)
+        red = fm.reduce_frame(frame, c, G, fit.model, fit.opt.gain)
+        return red, p, fit, (iy, ix, ys, xs, b)
+
+    def _compare_depth(self):
+        if self.w_cmp_src.value != "map":
+            self.w_cmp_info.value = _html_ok("the Ti displacement is fitted for single patterns only: choose a "
+                                             "pattern of the map", False)
+            return
+
+        def work():
+            red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
+            r = dp.fit_depth_pattern(red, fit.model, p, n_slabs=self.w_cmp_dn.value, log=self.log,
+                                     progress=self.job.progress, stop=self.job.stopped)
+            r.info.update(region=(ys, xs, b))
+            self.depth_results.append(r)
+            rows = "".join(f"<tr><td>{i + 1}</td><td>{a:.1f} ± {sa:.1f}</td><td>{w_:.1f} ± {sw:.1f}</td></tr>"
+                           for i, ((a, w_), (sa, sw)) in enumerate(zip(r.params, r.sigma)))
+            self.w_cmp_info.value = (
+                f"<small>depth layers of scan ({ys}, {xs}), {r.info['material']}, {r.info['thickness_nm']:.1f} nm "
+                f"(layer 1 = beam entrance): reduced chi2 {r.info['reduced_chi2_single']:.2f} (one displacement) -> "
+                f"{r.info['reduced_chi2']:.2f}, significance {r.significance():.0f} σ</small>"
+                f"<table><tr><th>layer</th><th>u (pm)</th><th>w (pm)</th></tr>{rows}</table>")
+        self.job.run(work)
+
     def _depth(self):
         if self.mapfitter is None or self.result is None:
             self.log("fit a map first")

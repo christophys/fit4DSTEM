@@ -32,12 +32,14 @@ from . import multislice as ms
 class SlabPropagator:
     """Rocking curves of a slab stack on the k grid of a library, with prefix caching."""
 
-    def __init__(self, engine: ms.Engine, k_axis, hk, radius_mrad, cache=16):
+    def __init__(self, engine: ms.Engine, k_axis, hk, radius_mrad, cache=16, centre=(0.0, 0.0)):
+        """Directions: centre + (k_axis x k_axis) within radius_mrad (mrad)."""
         self.eng = engine
         self.k = np.asarray(k_axis, float)
+        self.centre = np.asarray(centre, float)
         KX, KY = np.meshgrid(self.k, self.k, indexing="ij")
         self.mask = KX ** 2 + KY ** 2 <= (radius_mrad + 1.5 * (self.k[1] - self.k[0])) ** 2
-        self.dirs = np.stack([KX[self.mask], KY[self.mask]], 1)
+        self.dirs = np.stack([KX[self.mask], KY[self.mask]], 1) + self.centre[None]
         self.hk = np.asarray(hk, int)
         self.ix, self.iy = engine.reflection_index(self.hk)
         self.P = engine._propagators(self.dirs)
@@ -200,4 +202,78 @@ def fit_depth(patterns, model: fm.DetectorModel, material, n_slabs=2, thickness_
         log(f"depth fit ({N} slabs, {len(patterns)} patterns): {prop.n_runs} multislice runs, "
             f"{time.time() - t0:.0f} s; slab displacements (pm): "
             + "; ".join(f"({a:.1f}+-{sa:.1f}, {b:.1f}+-{sb:.1f})" for (a, b), (sa, sb) in zip(par, res.sigma)))
+    return res
+
+
+def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None, regularization=0.02, max_nfev=15,
+                      sampling=None, log=None, progress=None, stop=None, fit_background=True):
+    """Ti displacement in ``n_slabs`` equal slabs along the beam for ONE pattern (reduced pattern ``red``), with
+    thickness and tilt fixed at the single-displacement fit ``p`` (t, tilt x, tilt y, u, w[, f]).  The multislice
+    is computed only for the incident directions this pattern needs (a window around its tilt), so a fit takes
+    minutes.  The material is the one of the libraries that dominates (f_STO > 0.5: the second library).  The
+    first stage (all slabs equal) gives the reference cost of a single displacement; the result's significance()
+    is the square root of the cost reduction."""
+    p = np.asarray(p, float)
+    t_nm, tx, ty, u0, w0 = p[:5]
+    f = p[5] if len(p) > 5 else None
+    names = model.names
+    if material is None:
+        material = names[1] if (f is not None and f > 0.5 and len(names) > 1) else names[0]
+    lib = model.libs[material]
+    meta = lib.meta
+    mat = cr.Material(**meta["material"])
+    eng = ms.Engine(mat, meta["zone"], meta["energy_eV"], sampling or meta.get("sampling", 0.08),
+                    meta.get("slices_per_cell"), meta.get("debye_waller_B"), meta.get("absorption", 0.0), "cpu")
+    step = float(lib.k[1] - lib.k[0])
+    # directions relative to the crystal: pixel direction - tilt, i.e. a window centred on -tilt; on that window
+    # the pixel at direction k sits at k (relative to the window centre)
+    kx, ky = red.geo.kx, red.geo.ky
+    R = float(np.max(np.hypot(kx, ky))) + step
+    k_axis = np.arange(-np.ceil(R / step) * step, np.ceil(R / step) * step + 1e-9, step)
+    prop = SlabPropagator(eng, k_axis, model.hk, R, centre=(-tx, -ty))
+    n_total = int(round(t_nm * 10 / eng.Lz))
+    N = int(n_slabs)
+    ya = fm._anscombe(red.y)
+    t0 = time.time()
+
+    def residual(q):
+        par = q.reshape(N, 2)
+        segs, _ = slab_segments(n_total, par, [1.0] * N)
+        C = prop.curves(segs)
+        I = ms.sample_curves(C, k_axis, red.geo.gi, kx, ky) * red.geo.ap
+        _, _, M = fm.linear_scale(I, red.B, red.y, fit_background)
+        reg = np.sqrt(regularization) * (par - par.mean(0)).ravel()
+        if progress:
+            progress(min(0.99, prop.n_runs / (max_nfev * (2 * N + 1) + 3)), f"depth fit: {prop.n_runs} multislice "
+                     f"runs, {time.time() - t0:.0f} s")
+        if stop and stop():
+            raise InterruptedError("stopped")
+        return np.concatenate([ya - fm._anscombe(M), reg])
+
+    lo, hi = np.full(2 * N, -60.0), np.full(2 * N, 60.0)
+    s1 = least_squares(lambda q: residual(np.tile(q, N)), np.clip([u0, w0], -59, 59), bounds=(lo[:2], hi[:2]),
+                       diff_step=np.full(2, 0.02), x_scale=5.0, max_nfev=max_nfev, method="trf")
+    cost_single = float(2 * s1.cost)
+    q0 = np.tile(s1.x, N)
+    sol = least_squares(residual, q0, bounds=(lo, hi), diff_step=np.full(2 * N, 0.02), x_scale=5.0,
+                        max_nfev=max_nfev, method="trf")
+    J = sol.jac
+    chi = 2 * sol.cost / max(len(red.y) - 2 * N, 1)
+    cov = np.linalg.pinv(J.T @ J) * max(1.0, chi)
+    sig = np.sqrt(np.clip(np.diag(cov), 0, None))
+    dd = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
+    par = sol.x.reshape(N, 2)
+    _, edges = slab_segments(n_total, par, [1.0] * N)
+    P = cr.polarization(mat, meta["zone"], par[:, 0], par[:, 1])
+    res = DepthResult(N, par, sig.reshape(N, 2), edges.tolist(), cov / np.outer(dd, dd), float(2 * sol.cost),
+                      cost_single, len(red.y), P,
+                      dict(thickness_nm=float(t_nm), tilt=(float(tx), float(ty)), material=material,
+                           n_cells=n_total, multislice_runs=prop.n_runs, directions=len(prop.dirs),
+                           seconds=time.time() - t0, single=(float(s1.x[0]), float(s1.x[1])),
+                           reduced_chi2_single=cost_single / max(len(red.y) - 2, 1), reduced_chi2=chi))
+    if log:
+        log(f"depth fit ({N} slabs, {material}, {t_nm:.1f} nm): {prop.n_runs} multislice runs, "
+            f"{time.time() - t0:.0f} s; single ({s1.x[0]:.1f}, {s1.x[1]:.1f}) pm; slabs (entrance first): "
+            + "; ".join(f"({a:.1f}+-{sa:.1f}, {b:.1f}+-{sb:.1f})" for (a, b), (sa, sb) in zip(par, res.sigma))
+            + f"; reduced chi2 {res.info['reduced_chi2_single']:.2f} -> {chi:.2f}")
     return res
