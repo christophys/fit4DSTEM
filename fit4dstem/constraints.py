@@ -407,3 +407,46 @@ def group_neighbours(groups, k=2):
                     nb.append(j)
         out.append(nb)
     return out
+
+
+# ---------------------------------------------------------------------------------------------- layer purity
+@dataclass
+class LayerModel:
+    """Expected SrTiO3 fraction across the layers: a square wave (period, SrTiO3 share ``duty``, phase) blurred by a
+    Gaussian (probe size, beam spreading); pure layers, mixtures only at the interfaces."""
+    period_nm: float
+    duty: float
+    phase_nm: float
+    blur_nm: float
+    lo: float = 0.0
+    hi: float = 1.0
+
+    def __call__(self, s_nm):
+        s = np.asarray(s_nm, float)
+        x = np.linspace(-3 * self.blur_nm - 1e-6, 3 * self.blur_nm + 1e-6, 31)
+        k = np.exp(-x ** 2 / (2 * max(self.blur_nm, 1e-3) ** 2))
+        k /= k.sum()
+        ph = np.mod((s[..., None] - x - self.phase_nm) / self.period_nm, 1.0)
+        sq = (ph < self.duty).astype(float)
+        return self.lo + (self.hi - self.lo) * (sq * k).sum(-1)
+
+
+def fit_layer_model(s_nm, f, period_nm, duty=0.29, blur_nm=0.5):
+    """Fit of :class:`LayerModel` to the SrTiO3 fractions of the line sums (robust; period within +-5 %)."""
+    from scipy.optimize import least_squares
+    s_nm, f = np.asarray(s_nm, float), np.asarray(f, float)
+    ok = np.isfinite(f)
+    s_nm, f = s_nm[ok], f[ok]
+    best = None
+    for ph in np.linspace(0, period_nm, 24, endpoint=False):
+        def res(q):
+            m = LayerModel(q[0], q[1], q[2], q[3], q[4], q[5])
+            return m(s_nm) - f
+        q0 = [period_nm, duty, ph, blur_nm, np.quantile(f, 0.05), np.quantile(f, 0.95)]
+        lo = [0.95 * period_nm, 0.05, ph - period_nm, 0.05, -0.2, 0.3]
+        hi = [1.05 * period_nm, 0.95, ph + period_nm, 3.0, 0.7, 1.2]
+        r = least_squares(res, q0, bounds=(lo, hi), loss="soft_l1", f_scale=0.1)
+        if best is None or r.cost < best.cost:
+            best = r
+    q = best.x
+    return LayerModel(*[float(v) for v in q])

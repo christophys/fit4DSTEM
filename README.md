@@ -155,6 +155,33 @@ stack. Summing them gives about 10⁸ counts per line without mixing the layers 
   computed only for that pattern's directions (a few minutes). It reports the χ² of one displacement vs. the
   layers and the correlations.
 
+### Monotonic pixels first (steps 5, 6)
+
+A detector pixel belongs to one disc (fixed g) and one incident direction. Its excitation error s_g changes with
+the crystal tilt. `fit4dstem.monotonic` asks which pixels pin a parameter down without nearby local minima:
+
+* **Step 5, Bloch-wave analysis.** abTEM Bloch waves of BaTiO3 for the directions around the line results and
+  thicknesses 0–150 nm (one diagonalization per direction, about 0.1 s). For the strongest discs (default 35)
+  three scores are computed:
+  * thickness: the length of the monotonic stretch of I(t) around the current thickness, after a 2 nm
+    smoothing, with full score at ≥ 15 nm;
+  * tilt: the monotonicity of I when the direction is moved ±3 mrad along g, i.e. when s_g changes;
+  * after the thickness is known, u and w: the monotonicity of I over ±40 pm (9 structures each).
+
+  No pixel is monotonic over 0–150 nm at 60 kV. The curves have 20–30 extrema, so the thickness score measures
+  the stretch around the estimate.
+* **Step 6, annealed weights.** Each pixel's weight is 1 + α·score. The first stage is strongly weighted
+  (α = 9 for thickness/tilt, 30 for u/w) and picks the best of several starts, including a thickness ladder of
+  ±6/12/20 nm. Each later stage starts from the previous solution with a smaller α (9 → 3 → 1 → 0; 30 → 3 → 0).
+  A stage is accepted only when the unweighted reduced χ² does not get worse.
+* **Bins.** The scan is first binned (default 4 horizontal × 1 vertical). The bins are fitted for thickness and
+  tilt (u = w = 0), then the displacement monotonicity is computed, then u, w (with thickness and tilt held
+  near the bin result). Finally the bins are dissolved, and every single pattern is refined from its bin with
+  priors towards it.
+* **Pure layers.** A square wave of the layer period is fitted to the line results, with the SrTiO3 share and
+  phase free and blurred by a Gaussian for the probe (`constraints.LayerModel`), then set to 0/1. It is the
+  prior for the SrTiO3 fraction f (σ_f = 0.15), so mixtures remain only at the interfaces.
+
 A library for crystal tilts around T is centred on the incident directions −T (the direction relative to the
 crystal is pixel direction − tilt; `multislice.library_centre_for_tilt`). The builder takes the crystal tilt.
 

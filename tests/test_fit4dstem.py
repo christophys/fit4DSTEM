@@ -238,3 +238,42 @@ def test_centred_library_matches_zone_library(libs):
             model.window(red.geo, T, margin=0.0)
             assert getattr(model, "n_outside", 0) == 0
     assert np.abs(out[0] - out[1]).max() < 2e-3 * out[0].max()
+
+
+def test_binned_pipeline_with_monotonic_weights(libs, tmp_path):
+    """4 x 1 bins -> thickness/tilt (annealed weights) -> u, w of the bins -> single patterns."""
+    from fit4dstem import layers as ly, monotonic as mo
+    shape = (3, 8)
+    T = syn.truth_fields(shape, t_range_nm=(10.0, 10.0), amp_pm=12.0, tilt_amp_mrad=0.0)
+    T["u_pm"][:] = 10.0
+    T["w_pm"][:] = -8.0
+    S = syn.make_dataset(libs, scan_shape=shape, det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0, dose=4e5,
+                         descan_px=(0.0, 0.0), descan_quad_px=0.0, field_mrad=0.0, truth=T)
+    np.save(tmp_path / "s.npy", S["data"])
+    ds = fio.open_dataset(str(tmp_path / "s.npy"))
+    pos = fio.coarse_positions(shape, 3)
+    fr = np.array([S["data"][p] for p in pos])
+    cal = calm.initial_calibration(fr)
+    calm.coarse_calibration(fr, pos, cal, distortion_order=3)
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry = best["B"]
+    cal.mrad_per_px = cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    calm.apply_interpolated(cal, shape)
+    model = fm.DetectorModel(libs, cal)
+    fit = fm.PatternFitter(model, fm.FitOptions(mixture=True, refine_lattice=False, t_grid_step_nm=1.0))
+    g = ly.bin_groups(shape, None, (1, 4))
+    assert g.count == 6
+    k = np.linspace(-6, 6, 13)
+    gi = np.arange(len(model.hk))
+    rng = np.random.default_rng(1)
+    sc = rng.uniform(0, 1, (len(gi), 13, 13))
+    maps = mo.MonotonicityMaps(k, (0.0, 0.0), gi, model.g, sc, sc, sc, sc)
+    bins, R = mo.binned_pipeline(ds, cal, fit, g, maps, lambda y, x: [12.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+                                 lambda y, x: (np.full(6, np.nan), np.full(6, np.inf)), maps_uw=maps,
+                                 alphas_tt=(9.0, 0.0), alphas_uw=(30.0, 0.0), t_ladder=(-4, 4))
+    assert np.all(np.abs(bins["P_tt"][:, 0] - 10.0) < 1.0), bins["P_tt"][:, 0]
+    assert np.all(np.abs(bins["P"][:, 3] - 10.0) < 4.0), bins["P"][:, 3]
+    assert R.done.all() and R.params.shape[:2] == shape
+    assert np.median(np.abs(R.params[..., 3] - 10.0)) < 4.0 and np.median(np.abs(R.params[..., 4] + 8.0)) < 4.0

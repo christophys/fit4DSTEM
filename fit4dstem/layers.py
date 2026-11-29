@@ -167,6 +167,27 @@ def line_groups(scan_shape, angle_deg=0.0, width_px=1.0, segments=1, roi=None, m
                       mean_of(p), mean_of(Yc), mean_of(Xc))
 
 
+def bin_groups(scan_shape, roi=None, bins=(1, 4)):
+    """Scan positions binned in blocks of bins = (rows, columns) (default 4 horizontal x 1 vertical), as
+    LineGroups (line = bin number), so that average_patterns / fit_lines work on them."""
+    sy, sx = scan_shape
+    y0, y1, x0, x1 = roi if roi is not None else (0, sy, 0, sx)
+    by, bx = bins
+    index = np.full(scan_shape, -1, int)
+    cy, cx, n = [], [], []
+    k = 0
+    for y in range(y0, y1 - by + 1, by):
+        for x in range(x0, x1 - bx + 1, bx):
+            index[y:y + by, x:x + bx] = k
+            cy.append(y + (by - 1) / 2)
+            cx.append(x + (bx - 1) / 2)
+            n.append(by * bx)
+            k += 1
+    z = np.zeros(k)
+    return LineGroups(0.0, float(by), 1, index, z, z.astype(int), np.arange(k), np.array(n), z, np.array(cy),
+                      np.array(cx))
+
+
 # ---------------------------------------------------------------------------------------------- averaging
 @dataclass
 class LineAverages:

@@ -248,6 +248,12 @@ def reduce_frame(frame, c, G, model: DetectorModel, gain=1.0):
                    np.asarray(c, float), np.asarray(G, float))
 
 
+def set_weights(red, w):
+    """Pixel weights of a reduced pattern (None: equal)."""
+    red._w = None if w is None else np.asarray(w, float)
+    red._sw = None
+
+
 # ====================================================================== feature size ==
 
 
@@ -416,14 +422,27 @@ class PatternFitter:
         z = z[np.isfinite(z)]
         return float(np.sqrt(1.0 + self.opt.prior_weight * float(z @ z)))
 
+    @staticmethod
+    def _sqrt_w(red):
+        """Pixel weights set on the reduced pattern (red._w, e.g. monotonic pixels first; normalized to mean 1)."""
+        w = getattr(red, "_w", None)
+        if w is None:
+            return 1.0
+        sw = getattr(red, "_sw", None)
+        if sw is None or sw.shape != w.shape:
+            sw = red._sw = np.sqrt(w / np.mean(w))
+        return sw
+
     def cost(self, red, p):
         M, _, _ = self.predict(red, p)
-        r = (_anscombe(red.y) - _anscombe(M)) * (self._fs_factor(red, M) * self._prior_factor(red, p))
+        r = (_anscombe(red.y) - _anscombe(M)) * self._sqrt_w(red) * (self._fs_factor(red, M) *
+                                                                    self._prior_factor(red, p))
         return float(r @ r)
 
     def residuals(self, red, p, curves=None):
         M, _, _ = self.predict(red, p, curves)
-        return (_anscombe(red.y) - _anscombe(M)) * (self._fs_factor(red, M) * self._prior_factor(red, p))
+        return (_anscombe(red.y) - _anscombe(M)) * self._sqrt_w(red) * (self._fs_factor(red, M) *
+                                                                       self._prior_factor(red, p))
 
     def chi2(self, red, p):
         """Reduced chi^2 (Anscombe residuals, without the feature-size factor) and the feature sizes (data,
@@ -516,7 +535,7 @@ class PatternFitter:
             for f in fr:
                 I = self.model.render(cv, red.geo, (tx, ty), f)
                 _, _, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
-                r = y_a - _anscombe(M)
+                r = (y_a - _anscombe(M)) * self._sqrt_w(red)
                 q = [t, tx, ty, u, w] + ([] if f is None else [f])
                 out.append((float(r @ r) * (self._fs_factor(red, M) * self._prior_factor(red, q)) ** 2, q))
         return out

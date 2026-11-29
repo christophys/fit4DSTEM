@@ -27,6 +27,7 @@ from . import eln
 from . import fitting as fm
 from . import io as fio
 from . import layers as ly
+from . import monotonic as mo
 from . import constraints as cs
 from . import multislice as ms
 from . import nxem
@@ -1104,6 +1105,29 @@ class App:
                                  button_style="warning", layout=W.Layout(width="320px"),
                                  tooltip="every pattern (no binning) of the ROI, starting from the fit of its line")
         self.w_ly_all.on_click(lambda _: self._ly_fit_all())
+        # monotonic pixels first: Bloch-wave analysis, binned fits
+        self.w_mo_tmax = W.FloatText(value=150.0, description="Bloch: max. thickness (nm)", style=_S, layout=_LS())
+        self.w_mo_n = W.BoundedIntText(value=35, min=5, max=200, description="strongest discs", style=_S,
+                                       layout=_LS())
+        self.w_mo_go = W.Button(description="5 monotonicity analysis (abTEM Bloch waves)", icon="sort-amount-asc",
+                                layout=W.Layout(width="340px"),
+                                tooltip="which pixels (g, excitation error) determine thickness and tilt without "
+                                        "nearby local minima; BaTiO3, around the line results")
+        self.w_mo_go.on_click(lambda _: self._mono_analyse())
+        self.w_mo_bins = W.Text(value="4, 1", description="bins (horizontal, vertical)", style=_S, layout=_LS())
+        self.w_mo_purity = W.Checkbox(value=True, description="pure SrTiO3 / BaTiO3 layers (mixtures only at the "
+                                                              "interfaces)", indent=False,
+                                      layout=W.Layout(width="420px"))
+        self.w_mo_sf = W.FloatText(value=0.15, description="σ f", style=_S, layout=W.Layout(width="200px"))
+        self.w_mo_dissolve = W.Checkbox(value=True, description="dissolve the bins at the end", indent=False)
+        self.w_mo_run = W.Button(description="6 binned fit, monotonic pixels first", icon="play",
+                                 button_style="warning", layout=W.Layout(width="320px"),
+                                 tooltip="bins -> thickness + tilt (weights annealed to equal) -> Ti displacement "
+                                         "monotonicity -> u, w of the bins -> every single pattern")
+        self.w_mo_run.on_click(lambda _: self._mono_binned())
+        self.mono_maps = None
+        self.mono_bins = None
+        self.layer_period_px = None
         self.w_ly_info = W.HTML()
         self.w_ly_img = self._img("900px")
         # visual comparison of data and fitted model
@@ -1174,6 +1198,11 @@ class App:
             W.HBox([self.w_cs_ramp, self.w_cs_surface, self.w_cs_inc]),
             W.HBox([self.w_cs_tilt, self.w_cs_knots]), W.HBox([self.w_cs_w, self.w_cs_st, self.w_cs_sa]),
             W.HBox([self.w_ly_avg, self.w_ly_fit, self.w_ly_smooth]), W.HBox([self.w_ly_lib, self.w_ly_all]),
+            W.HTML("<b>Monotonic pixels first</b> (pixels whose intensity changes monotonically with thickness / "
+                   "tilt / Ti displacement get higher weights, annealed to equal weights as chi2 improves; "
+                   "fits start on binned scan positions)"),
+            W.HBox([self.w_mo_tmax, self.w_mo_n, self.w_mo_go]),
+            W.HBox([self.w_mo_bins, self.w_mo_purity, self.w_mo_sf]), W.HBox([self.w_mo_dissolve, self.w_mo_run]),
             self.w_ly_info,
             self.w_ly_img])
         acc_l = W.Accordion(children=[layers_box])
@@ -1900,6 +1929,7 @@ class App:
             roi = self._roi(self.w_roi.value, self.ds.scan_shape)
             sub = img if roi is None else img[roi[0]:roi[1], roi[2]:roi[3]]
             ang, per, con = ly.layer_orientation(sub)
+            self.layer_period_px = float(per)
             self.w_ly_angle.value = round(ang, 3)
             self.log(f"layers: lines at {ang:.2f}° to the scan x axis, period {per:.1f} scan px "
                      f"({per * self.w_step.value:.2f} nm), profile contrast {con:.2f}")
@@ -2116,6 +2146,133 @@ class App:
             self._compute_strain()
             self._show_maps()
         self.job.run(work)
+
+    # ------------------------------------------------------------------ monotonic pixels first
+    def _mono_context(self):
+        if self.line_result is None or self.line_avg is None:
+            raise ValueError("fit the line sums first (steps 1, 2)")
+        roi = self._roi(self.w_roi.value, self.ds.scan_shape)
+        g = self.line_avg.groups
+        sel = np.isfinite(self.line_result.params).all(1)
+        if roi is not None:
+            y0, y1, x0, x1 = roi
+            ids = np.unique(g.index[y0:y1, x0:x1])
+            inside = np.zeros(len(sel), bool)
+            inside[ids[ids >= 0]] = True
+            sel &= inside
+        if not sel.any():
+            raise ValueError("no fitted line sums inside the region")
+        return roi, sel
+
+    def _mono_analyse(self):
+        def work():
+            roi, sel = self._mono_context()
+            model = self._make_model()
+            P = self.line_result.params[sel]
+            la = self.line_avg
+            tot = la.sums[sel].sum(0)
+            red = fm.reduce_frame(tot, la.centre[sel].mean(0), la.lattice[sel].mean(0), model)
+            gi = mo.strongest_discs(red, model, self.w_mo_n.value)
+            tc = np.nanmedian(P[:, 1:3], 0)
+            spread = float(np.nanmax(np.hypot(*(P[:, 1:3] - tc).T)))
+            alpha = self.cal.radius_px * self.cal.mrad_per_px
+            radius = alpha + 1.0 + spread + 3.0
+            t_fit = float(np.nanmedian(P[:, 0]))
+            self.log(f"monotonicity: {len(gi)} discs, crystal tilt {tc[0]:.2f}, {tc[1]:.2f} mrad, directions within "
+                     f"{radius:.1f} mrad, thickness 0-{self.w_mo_tmax.value:.0f} nm (score around {t_fit:.0f} nm)")
+            self.mono_maps = mo.analyse(cr.MATERIALS["BaTiO3"], "[100]", self.w_E.value * 1e3, model, gi, tc, radius,
+                                        t_range=(0.0, self.w_mo_tmax.value), t_fit=t_fit, step_mrad=0.6,
+                                        keep_curves=True, progress=self.job.progress, stop=self.job.stopped,
+                                        log=self.log)
+            m = self.mono_maps
+            k = m.k_axis
+            KX, KY = np.meshgrid(k, k, indexing="ij")
+            disc = KX ** 2 + KY ** 2 <= alpha ** 2
+            rows = sorted(((tuple(int(v) for v in model.hk[i]), np.nanmean(m.thickness[n][disc]),
+                            np.nanmean(m.tilt[n][disc])) for n, i in enumerate(gi)), key=lambda r: -r[1])
+            self.w_ly_info.value = ("<b>Most monotonic discs</b> (score 0-1 over the disc; thickness / tilt): " +
+                                    ", ".join(f"({a},{b}) {x:.2f}/{y:.2f}" for (a, b), x, y in rows[:10]))
+        self.job.run(work)
+
+    def _mono_binned(self):
+        def work():
+            if self.mono_maps is None:
+                raise ValueError("run the monotonicity analysis first (step 5)")
+            roi, sel = self._mono_context()
+            v = [int(float(a)) for a in self.w_mo_bins.value.replace(";", ",").split(",")]
+            bx, by = (v + [1])[:2]
+            groups = ly.bin_groups(self.ds.scan_shape, roi, (by, bx))
+            model = self._make_model()
+            fit = fm.PatternFitter(model, self._options())
+            npar = fit.nparam
+            prior0 = ly.line_prior(self.line_avg.groups, self.line_result)
+            from .layers import _coords
+            sc, pc = _coords(self.ds.scan_shape, self.line_avg.groups.angle_deg)
+            step = self.w_step.value
+            lm = None
+            if self.w_mo_purity.value and npar == 6:
+                g = self.line_avg.groups
+                ok = np.isfinite(self.line_result.params[:, 5])
+                lines = np.unique(g.line[ok])
+                s_l = np.array([g.s[ok & (g.line == q)].mean() for q in lines]) * step
+                f_l = np.array([np.nanmedian(self.line_result.params[ok & (g.line == q), 5]) for q in lines])
+                if self.layer_period_px:
+                    period = self.layer_period_px * step
+                else:
+                    period = self._layer_period_nm(s_l, f_l)
+                    self.log(f"layer period from the SrTiO3 fraction: {period:.2f} nm (use 'find layer angle' "
+                             f"for the period from the image)")
+                m0 = cs.fit_layer_model(s_l, f_l, period)
+                lm = cs.LayerModel(m0.period_nm, m0.duty, m0.phase_nm, m0.blur_nm, 0.0, 1.0)
+                self.log(f"layer model: period {m0.period_nm:.2f} nm, SrTiO3 share {m0.duty:.2f}, interface blur "
+                         f"{m0.blur_nm:.2f} nm (reference for f: pure layers)")
+
+            def start_of(y, x):
+                iy, ix = int(round(y)), int(round(x))
+                st_ = prior0(iy, ix)
+                if st_:
+                    return st_[0]
+                ref, _ = reference_of(y, x)
+                return np.nan_to_num(ref, nan=0.0)
+
+            def reference_of(y, x):
+                iy, ix = int(round(y)), int(round(x))
+                ref = np.full(npar, np.nan)
+                sig = np.full(npar, np.inf)
+                if self.ramp is not None:
+                    ref[0], sig[0] = self.ramp(sc[iy, ix], pc[iy, ix]), self.w_cs_st.value
+                if self.tilt_field is not None:
+                    tt = self.tilt_field(iy, ix)[0]
+                    if np.isfinite(tt).all():
+                        ref[1:3], sig[1:3] = tt, self.w_cs_sa.value
+                if lm is not None:
+                    ref[5], sig[5] = float(lm(sc[iy, ix] * step)), self.w_mo_sf.value
+                return ref, sig
+            bins, R = mo.binned_pipeline(self.ds, self.cal, fit, groups, self.mono_maps, start_of, reference_of,
+                                         material=cr.MATERIALS["BaTiO3"], energy_eV=self.w_E.value * 1e3,
+                                         dissolve=self.w_mo_dissolve.value, prior_weight=self.w_cs_w.value,
+                                         progress=self.job.progress, stop=self.job.stopped, log=self.log)
+            self.mono_bins = bins
+            if R is not None:
+                self.result = R
+                self.result_fitter = fit
+                self.mapfitter = None
+                self._compute_strain()
+                self._show_maps()
+        self.job.run(work)
+
+    @staticmethod
+    def _layer_period_nm(s_nm, f):
+        """Period of the SrTiO3 fraction across the layers (strongest Fourier component)."""
+        o = np.argsort(s_nm)
+        s_nm, f = s_nm[o], np.nan_to_num(f[o] - np.nanmean(f))
+        ds_ = np.median(np.diff(s_nm))
+        F = np.abs(np.fft.rfft(f, 8 * len(f)))
+        q = np.fft.rfftfreq(8 * len(f), ds_)
+        F[q < 1.0 / (0.5 * (s_nm[-1] - s_nm[0]))] = 0
+        F[q > 1.0 / (2.5 * ds_)] = 0
+        F *= np.sqrt(np.maximum(q, 0))                  # whiten: slow thickness-related trends dominate otherwise
+        return float(1.0 / q[np.argmax(F)])
 
     # ------------------------------------------------------------------ data vs model
     def _compare(self, quiet=False):
