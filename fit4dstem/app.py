@@ -29,6 +29,7 @@ from . import io as fio
 from . import layers as ly
 from . import monotonic as mo
 from . import transfer as tf
+from . import supercell as scm
 from . import constraints as cs
 from . import multislice as ms
 from . import nxem
@@ -1135,6 +1136,24 @@ class App:
         self.mono_maps = None
         self.mono_bins = None
         self.layer_period_px = None
+        # 3D sample model: supercell probe propagation, column by column
+        self.w_sc_n = W.BoundedIntText(value=9, min=3, max=21, step=2, description="supercell (columns)", style=_S,
+                                       layout=_LS())
+        self.w_sc_layers = W.BoundedIntText(value=4, min=1, max=8, description="layers", style=_S,
+                                            layout=W.Layout(width="200px"))
+        self.w_sc_sig = W.FloatText(value=1.5, description="σ tilt (cells)", style=_S, layout=W.Layout(width="220px"))
+        self.w_sc_it = W.BoundedIntText(value=3, min=1, max=20, description="iterations", style=_S,
+                                        layout=W.Layout(width="200px"))
+        self.w_sc_nocentral = W.Checkbox(value=False, description="leave the central disc out of chi2",
+                                         indent=False, layout=W.Layout(width="260px"))
+        self.w_sc_go = W.Button(description="7 refine 3D model (supercells)", icon="cubes", button_style="warning",
+                                layout=W.Layout(width="300px"),
+                                tooltip="unit-cell columns with N layer displacements, initialised from the current "
+                                        "pattern fits; probe through n x n columns around each column of the region "
+                                        "(roughly 2 min per column on one CPU core)")
+        self.w_sc_go.on_click(lambda _: self._supercell_refine())
+        self.sample_model = None
+        self.sample_results = None
         self.w_ly_info = W.HTML()
         self.w_ly_img = self._img("900px")
         # visual comparison of data and fitted model
@@ -1223,6 +1242,10 @@ class App:
                    "fits start on binned scan positions)"),
             W.HBox([self.w_mo_tmax, self.w_mo_n, self.w_mo_go]),
             W.HBox([self.w_mo_bins, self.w_mo_purity, self.w_mo_sf]), W.HBox([self.w_mo_dissolve, self.w_mo_run]),
+            W.HTML("<b>3D sample model</b> (columns of unit cells with N layer displacements; probe through a "
+                   "supercell around each column; experiment interpolated between the 4 nearest probe positions)"),
+            W.HBox([self.w_sc_n, self.w_sc_layers, self.w_sc_sig, self.w_sc_it]),
+            W.HBox([self.w_sc_nocentral, self.w_sc_go]),
             self.w_ly_info,
             self.w_ly_img])
         acc_l = W.Accordion(children=[layers_box])
@@ -2281,6 +2304,45 @@ class App:
                 self.mapfitter = None
                 self._compute_strain()
                 self._show_maps()
+        self.job.run(work)
+
+    def _supercell_refine(self):
+        def work():
+            R = self.result
+            if R is None or R.params.shape[-1] < 6:
+                raise ValueError("fit the patterns first (with the SrTiO3 fraction), e.g. step 6")
+            roi = self._roi(self.w_roi.value, self.ds.scan_shape) or (0, *self.ds.scan_shape[:1], 0,
+                                                                      self.ds.scan_shape[1])
+            sy, sx = self.ds.scan_shape
+            Pm = np.full((sy, sx, 6), np.nan)
+            ry0, _, rx0, _ = R.info.get("roi") or (0, 0, 0, 0)
+            Ry, Rx = R.params.shape[:2]
+            Pm[ry0:ry0 + Ry, rx0:rx0 + Rx] = R.params[..., :6]
+            angle = self.line_avg.groups.angle_deg if self.line_avg is not None else 0.0
+            model = self._make_model()
+            names = model.names
+            bto = "BaTiO3" if "BaTiO3" in names else names[0]
+            meta = model.libs[bto].meta
+            sm = scm.SampleModel.from_maps((sy, sx), self.w_step.value, cr.MATERIALS[bto].a / 10, angle, roi, Pm,
+                                           n_layers=self.w_sc_layers.value)
+            sim = scm.SupercellSimulator((cr.MATERIALS[bto], cr.MATERIALS.get("SrTiO3", cr.MATERIALS[bto])),
+                                         meta["zone"], meta["energy_eV"], 0.0835, meta.get("slices_per_cell"),
+                                         meta.get("debye_waller_B"), meta.get("absorption", 0.0),
+                                         n_sc=self.w_sc_n.value, alpha_mrad=self.cal.radius_px * self.cal.mrad_per_px)
+            cells = sorted(sm.cells_in(roi))
+            self.log(f"3D model: {sm.shape[0]} x {sm.shape[1]} columns, {len(cells)} to refine, supercell "
+                     f"{sim.NX} x {sim.NY} px")
+            opt = scm.RefineOptions(iterations=self.w_sc_it.value, exclude_central=self.w_sc_nocentral.value,
+                                    gradient_weight=float(self.w_gradw.value or 0.0),
+                                    sigma_tilt_cells=self.w_sc_sig.value)
+            exp = scm.ExperimentInterpolator(self.ds, self.cal, model)
+            self.sample_model = sm
+            self.sample_results = scm.refine_region(sim, sm, cells, exp, model, opt, log=self.log,
+                                                    progress=self.job.progress, stop=self.job.stopped)
+            c0 = np.median([r["chi2_start"] for r in self.sample_results])
+            c1 = np.median([r["chi2"] for r in self.sample_results])
+            self.w_ly_info.value = (f"<b>3D model</b>: {len(cells)} columns refined, median reduced chi2 {c0:.2f} -> "
+                                    f"{c1:.2f} (self.sample_model, self.sample_results)")
         self.job.run(work)
 
     @staticmethod
