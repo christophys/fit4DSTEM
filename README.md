@@ -174,11 +174,36 @@ is insensitive to slowly varying inelastic and thermal diffuse scattering.
   * The prefix cache of the slab propagator is keyed by κ.
   * Library fits use the κ the library was built with (builder field "absorption").
 * **Depth layers.**
+  * All N layers are equally thick: round(t/(N·c)) unit cells each, so the thickness used is N times that
+    (`info["layer_thickness_nm"]`, `info["thickness_used_nm"]`).
   * `fit_depth_pattern` fits one displacement first, then N layers, both with the same freedom (κ, tilt
     corrections of ±0.5 mrad, λ).
   * `info` holds both model patterns (`M_single`, `M`) and χ²(I) and χ²(dI) of both stages.
   * In the GUI (compare viewer): "depth layers" (1–8), "fit absorption" and "refine tilt". The result shows
     experiment / one displacement / N layers with normalized residuals.
+
+### Layer transfer matrices (`fit4dstem.transfer`)
+
+At a fixed layer thickness, a layer with displacement (u, w) acts linearly on the diffracted beams of each incident
+direction. `LayerTransfer` computes these matrices with the multislice, using every beam of a basis as input
+(exact inside the layer), on a (u, w) grid. A stack is then the product S_N ⋯ S_1 e₀, and displacements between
+grid points are interpolated bicubically (10 pm steps: 1–3% intensity error). `fit_layers_transfer` fits one
+displacement and then N layers. In the GUI, choose method → "precomputed layer transfer matrices".
+
+Measured for 80 nm BaTiO3 [100] at 60 kV with 4 layers and 421 directions (`transfer.benchmark`), the method is
+neither more accurate nor faster here than the exact multislice:
+
+| interface basis | rms intensity error | one layer matrix (2 CPU cores) |
+|---|---|---|
+| 69 beams (\|g\| ≤ 1.2 Å⁻¹) | 6.9% | 8 min |
+| 137 beams (\|g\| ≤ 1.6 Å⁻¹) | 5.2% | 16 min |
+
+* **Why the error:** the exit wave of a thick crystal channels on the atom columns and has a broad spectrum, so
+  truncating the basis between the layers costs accuracy.
+* **Why the cost:** a 7×7 (u, w) grid takes hours, while the exact stack multislice takes ~20 s per evaluation.
+* **When it pays off:** on a GPU, at higher voltage or for lighter crystals (fewer beams), or when one grid serves
+  many fits with the same direction window and layer thickness.
+* **Check:** with the full band limit as basis, the matrix product reproduces the multislice to < 10⁻⁴.
 
 ### Monotonic pixels first (steps 5, 6)
 

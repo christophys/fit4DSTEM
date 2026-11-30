@@ -28,6 +28,7 @@ from . import fitting as fm
 from . import io as fio
 from . import layers as ly
 from . import monotonic as mo
+from . import transfer as tf
 from . import constraints as cs
 from . import multislice as ms
 from . import nxem
@@ -1151,6 +1152,15 @@ class App:
                                     layout=W.Layout(width="170px"))
         self.w_cmp_tilt = W.Checkbox(value=True, description="refine tilt (±0.5 mrad)", indent=False,
                                      layout=W.Layout(width="190px"))
+        self.w_cmp_meth = W.Dropdown(options=[("exact multislice of the stack", "exact"),
+                                              ("precomputed layer transfer matrices", "transfer")],
+                                     value="exact", description="method", style=_S, layout=W.Layout(width="420px"),
+                                     tooltip="transfer matrices: one matrix per layer displacement on a (u, w) grid "
+                                             "(multislice with every basis beam as input), stacks are matrix "
+                                             "products; the beam basis is truncated between the layers (see "
+                                             "fit4dstem.transfer for accuracy and cost)")
+        self.w_cmp_tgrid = W.Text(value="30, 10", description="grid ±range, step (pm)", style=_S, layout=_LS())
+        self.w_cmp_tgmax = W.FloatText(value=1.6, description="interface beams |g| ≤ (1/Å)", style=_S, layout=_LS())
         self.w_cmp_depth = W.Button(description="fit Ti displacement per depth layer", icon="align-justify",
                                     layout=W.Layout(width="300px"),
                                     tooltip="this pattern only (a few minutes): thickness and tilt of its fit, "
@@ -1220,6 +1230,7 @@ class App:
         acc_l.selected_index = None
         cmp_box = W.VBox([W.HBox([self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full, self.w_cmp_go]),
                           W.HBox([self.w_cmp_dn, self.w_cmp_abs, self.w_cmp_tilt, self.w_cmp_depth]),
+                          W.HBox([self.w_cmp_meth, self.w_cmp_tgrid, self.w_cmp_tgmax]),
                           self.w_cmp_info, self.w_cmp_img])
         acc_c = W.Accordion(children=[cmp_box])
         acc_c.set_title(0, "compare data and fitted model (any pattern of the map, any line sum)")
@@ -2355,6 +2366,8 @@ class App:
 
         def work():
             red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
+            if self.w_cmp_meth.value == "transfer":
+                return self._compare_depth_transfer(red, p, fit, ys, xs)
             r = dp.fit_depth_pattern(red, fit.model, p, n_slabs=self.w_cmp_dn.value, log=self.log,
                                      progress=self.job.progress, stop=self.job.stopped,
                                      gradient_weight=float(self.w_gradw.value or 0.0),
@@ -2382,6 +2395,47 @@ class App:
                                                         labels=("experiment", "one displacement",
                                                                 f"{r.n_slabs} depth layers"))
         self.job.run(work)
+
+    def _compare_depth_transfer(self, red, p, fit, ys, xs):
+        """Layer-resolved Ti displacement with precomputed layer transfer matrices (equally thick layers)."""
+        model = fit.model
+        f = p[5] if len(p) > 5 else None
+        names = model.names
+        material = names[1] if (f is not None and f > 0.5 and len(names) > 1) else names[0]
+        lib = model.libs[material]
+        meta = lib.meta
+        eng = ms.Engine(cr.Material(**meta["material"]), meta["zone"], meta["energy_eV"], meta.get("sampling", 0.08),
+                        meta.get("slices_per_cell"), meta.get("debye_waller_B"), meta.get("absorption", 0.0), "cpu")
+        N = int(self.w_cmp_dn.value)
+        n_layer = max(1, int(round(p[0] * 10 / eng.Lz / N)))
+        step = float(lib.k[1] - lib.k[0])
+        k, mask, dirs = tf.window_for(red, model, (p[1], p[2]), step, 0.5 if self.w_cmp_tilt.value else 0.0)
+        rng, st = [float(v) for v in self.w_cmp_tgrid.value.replace(";", ",").split(",")[:2]]
+        ug = np.arange(p[3] - rng, p[3] + rng + 1e-6, st)
+        wg = np.arange(p[4] - rng, p[4] + rng + 1e-6, st)
+        lt = tf.LayerTransfer(eng, dirs, model.hk, n_layer, self.w_cmp_tgmax.value)
+        self.log(f"layer transfer matrices: {len(ug)} x {len(wg)} displacements, {lt.n_beams} beams, {len(dirs)} "
+                 f"directions, {n_layer} cells per layer ({n_layer * eng.Lz / 10:.2f} nm), "
+                 f"{len(ug) * len(wg) * lt.nbytes_per_matrix() / 1e9:.1f} GB")
+        lt.precompute(ug, wg, progress=self.job.progress, stop=self.job.stopped, log=self.log)
+        out = tf.fit_layers_transfer(red, model, p, lt, k, mask, N, gradient_weight=float(self.w_gradw.value or 0),
+                                     fit_tilt=self.w_cmp_tilt.value, log=self.log)
+        rows = "".join(f"<tr><td>{i + 1}</td><td>{a:.1f} ± {sa:.1f}</td><td>{w_:.1f} ± {sw:.1f}</td></tr>"
+                       for i, ((a, w_), (sa, sw)) in enumerate(zip(out["params"], out["sigma"])))
+        self.w_cmp_info.value = (
+            f"<small>transfer-matrix layers of scan ({ys}, {xs}), {material}, {N} x {n_layer * eng.Lz / 10:.2f} nm: "
+            f"one displacement ({out['single'][0]:.1f}, {out['single'][1]:.1f}) pm: chi2(I) "
+            f"{out['chi2_I_single']:.2f}, chi2(dI) {out['chi2_grad_single']:.2f}; {N} layers: chi2(I) "
+            f"{out['chi2_I']:.2f}, chi2(dI) {out['chi2_grad']:.2f}</small>"
+            f"<table><tr><th>layer</th><th>u (pm)</th><th>w (pm)</th></tr>{rows}</table>")
+        shape = tuple(self.ds.det_shape)
+        imgs = []
+        for v in (red.y, out["M_single"], out["M"]):
+            a = np.zeros(int(np.prod(shape)))
+            a[red.geo.pix] = v
+            imgs.append(a.reshape(shape))
+        self.w_cmp_img.value = plots.compare_layers(*imgs, red.c if red.c is not None else self.cal.centre0,
+                                                    labels=("experiment", "one displacement", f"{N} layers"))
 
     def _depth(self):
         if self.mapfitter is None or self.result is None:

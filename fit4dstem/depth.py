@@ -211,8 +211,9 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
                       sampling=None, log=None, progress=None, stop=None, fit_background=True, gradient_weight=0.0,
                       fit_absorption=False, absorption=None, absorption_range=(0.0, 0.25), fit_tilt=False,
                       tilt_range_mrad=0.5, single_only=False, max_nfev_single=None):
-    """Ti displacement in ``n_slabs`` equal slabs along the beam for ONE pattern (reduced pattern ``red``), with
-    the thickness fixed at the single-displacement fit ``p`` (t, tilt x, tilt y, u, w[, f]).  The multislice is
+    """Ti displacement in ``n_slabs`` equally thick layers along the beam for ONE pattern (reduced pattern
+    ``red``), with the thickness fixed at the single-displacement fit ``p`` (t, tilt x, tilt y, u, w[, f]); every
+    layer has the same number of unit cells (round(t / N / c)), the thickness used is N times that.  The multislice is
     computed only for the incident directions this pattern needs (a window around its tilt).
 
     gradient_weight: lambda of the combined criterion (1 - lambda) chi2(I) + lambda chi2(dI/dtheta) (differential
@@ -241,8 +242,10 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
     R = float(np.max(np.hypot(kx[need], ky[need]))) + step + (tilt_range_mrad if fit_tilt else 0.0)
     k_axis = np.arange(-np.ceil(R / step) * step, np.ceil(R / step) * step + 1e-9, step)
     prop = SlabPropagator(eng, k_axis, model.hk, R, centre=(-tx, -ty))
-    n_total = int(round(t_nm * 10 / eng.Lz))
     N = int(n_slabs)
+    # all N layers equally thick: n_layer unit cells each (the total thickness is rounded to a multiple of N cells)
+    n_layer = max(1, int(round(t_nm * 10 / eng.Lz / N)))
+    n_total = N * n_layer
     lam = float(gradient_weight or 0.0)
     pairs = fm.gradient_pairs(red.geo, model.cal.det_shape)
     ya = fm._anscombe(red.y)
@@ -262,7 +265,7 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
     def model_of(q, n):
         par, kap, dt = split(q, n)
         eng.set_absorption(kap)
-        segs, _ = slab_segments(n_total, par, [1.0] * n)
+        segs = [(n_total // n, float(a), float(b)) for a, b in par]
         C = prop.curves(segs)
         # a tilt correction d moves the pixel directions relative to the crystal by -d
         I = ms.sample_curves(C, k_axis, red.geo.gi, kx - dt[0], ky - dt[1]) * red.geo.ap
@@ -334,14 +337,15 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
     sig = np.sqrt(np.clip(np.diag(cov), 0, None))
     dd = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
     par, kap, dt = split(q_n, N)
-    _, edges = slab_segments(n_total, par, [1.0] * N)
+    edges = np.arange(N + 1) * n_layer
     P = cr.polarization(mat, meta["zone"], par[:, 0], par[:, 1])
     j = 2 * N
     sig_kap = sig[j] / 100.0 if fit_absorption else None
     res = DepthResult(N, par, sig[:2 * N].reshape(N, 2), edges.tolist(), cov / np.outer(dd, dd), float(2 * sol.cost),
                       cost_single, len(red.y), P,
                       dict(thickness_nm=float(t_nm), tilt=(float(tx), float(ty)), material=material,
-                           n_cells=n_total, multislice_runs=prop.n_runs, directions=len(prop.dirs),
+                           n_cells=n_total, cells_per_layer=n_layer, layer_thickness_nm=n_layer * eng.Lz / 10,
+                           thickness_used_nm=n_total * eng.Lz / 10, multislice_runs=prop.n_runs, directions=len(prop.dirs),
                            seconds=time.time() - t0, single=(float(par1[0, 0]), float(par1[0, 1])),
                            gradient_weight=lam, absorption=float(kap), absorption_sigma=sig_kap,
                            absorption_single=float(kap1), tilt_correction=tuple(float(v) for v in dt),
