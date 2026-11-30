@@ -30,6 +30,7 @@ from . import layers as ly
 from . import monotonic as mo
 from . import transfer as tf
 from . import supercell as scm
+from . import ptycho as ptm
 from . import constraints as cs
 from . import multislice as ms
 from . import nxem
@@ -1154,6 +1155,17 @@ class App:
         self.w_sc_go.on_click(lambda _: self._supercell_refine())
         self.sample_model = None
         self.sample_results = None
+        self.w_pt_go = W.Button(description="8 parametrized ptychography (gradients)", icon="crosshairs",
+                                button_style="warning", layout=W.Layout(width="320px"),
+                                tooltip="refines the 3D model of step 7 (or a new one) with gradients from back-"
+                                        "propagated waves: layer displacements of the 3 x 3 columns around each "
+                                        "probe position, tilt (tilted propagator = phase ramp in / out), thickness "
+                                        "in single cells, local strain")
+        self.w_pt_go.on_click(lambda _: self._ptycho_refine())
+        self.w_pt_it = W.BoundedIntText(value=5, min=1, max=50, description="iterations", style=_S,
+                                        layout=W.Layout(width="200px"))
+        self.w_pt_strain = W.Checkbox(value=True, description="local strain", indent=False,
+                                      layout=W.Layout(width="130px"))
         self.w_ly_info = W.HTML()
         self.w_ly_img = self._img("900px")
         # visual comparison of data and fitted model
@@ -1246,6 +1258,7 @@ class App:
                    "supercell around each column; experiment interpolated between the 4 nearest probe positions)"),
             W.HBox([self.w_sc_n, self.w_sc_layers, self.w_sc_sig, self.w_sc_it]),
             W.HBox([self.w_sc_nocentral, self.w_sc_go]),
+            W.HBox([self.w_pt_it, self.w_pt_strain, self.w_pt_go]),
             self.w_ly_info,
             self.w_ly_img])
         acc_l = W.Accordion(children=[layers_box])
@@ -2343,6 +2356,35 @@ class App:
             c1 = np.median([r["chi2"] for r in self.sample_results])
             self.w_ly_info.value = (f"<b>3D model</b>: {len(cells)} columns refined, median reduced chi2 {c0:.2f} -> "
                                     f"{c1:.2f} (self.sample_model, self.sample_results)")
+        self.job.run(work)
+
+    def _ptycho_refine(self):
+        def work():
+            if self.sample_model is None:
+                raise ValueError("build / refine the 3D model first (step 7)")
+            sm = self.sample_model
+            model = self._make_model()
+            names = model.names
+            bto = "BaTiO3" if "BaTiO3" in names else names[0]
+            meta = model.libs[bto].meta
+            sim = ptm.PtychoSupercell((cr.MATERIALS[bto], cr.MATERIALS.get("SrTiO3", cr.MATERIALS[bto])),
+                                      meta["zone"], meta["energy_eV"], n_sc=self.w_sc_n.value, px_per_cell=(48, 50),
+                                      slices_per_cell=meta.get("slices_per_cell") or 6,
+                                      B=meta.get("debye_waller_B"), absorption=meta.get("absorption", 0.0),
+                                      alpha_mrad=self.cal.radius_px * self.cal.mrad_per_px)
+            opt = ptm.PtychoOptions(iterations=self.w_pt_it.value, exclude_central=self.w_sc_nocentral.value,
+                                    sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value)
+            exp = scm.ExperimentInterpolator(self.ds, self.cal, model)
+            ref = ptm.PtychoRefiner(sim, sm, exp, model, opt)
+            roi = self._roi(self.w_roi.value, self.ds.scan_shape) or sm.info.get("roi")
+            cells = sorted(sm.cells_in(roi))
+            self.log(f"parametrized ptychography: {len(cells)} columns")
+            self.sample_results = ptm.refine_region(ref, cells, log=self.log, progress=self.job.progress,
+                                                    stop=self.job.stopped)
+            c0 = np.median([r["chi2_start"] for r in self.sample_results])
+            c1 = np.median([r["chi2"] for r in self.sample_results])
+            self.w_ly_info.value = (f"<b>parametrized ptychography</b>: {len(cells)} columns, median reduced chi2 "
+                                    f"{c0:.2f} -> {c1:.2f}")
         self.job.run(work)
 
     @staticmethod
