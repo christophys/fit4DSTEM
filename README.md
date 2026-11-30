@@ -182,6 +182,36 @@ is insensitive to slowly varying inelastic and thermal diffuse scattering.
   * In the GUI (compare viewer): "depth layers" (1–8), "fit absorption" and "refine tilt". The result shows
     experiment / one displacement / N layers with normalized residuals.
 
+### 3D sample model and supercell probe propagation (`fit4dstem.supercell`)
+
+* **How the library and depth fits simulate patterns.** The discs are filled with individual plane waves: one
+  multislice per incident direction on a 0.75 mrad grid, through one periodic unit cell. Each detector pixel is
+  interpolated from the beam intensities of those directions. That is exact for a laterally homogeneous crystal
+  as long as the discs don't overlap (here 5.4 mrad radius, 12.2 mrad spacing). A probe through a periodic
+  supercell of n×n cells gives the same intensities at its incident directions (λ/(n·a) apart; tested to 10⁻³),
+  so its only disadvantage is the coarser angular sampling.
+* **`SampleModel`.** A grid of unit-cell columns covering the scanned region plus a margin, aligned with the
+  layers. Each column stores thickness, tilt, A-site species (BaTiO3/SrTiO3) and the Ti displacement (u, w) in N
+  equally thick layers. It is initialised from per-pattern fits (`from_maps`).
+* **`SupercellSimulator`.** Builds a periodic n_sc×n_sc supercell (default 9×9) around a column on the fly.
+  * Every column has its own displacements in every layer. A column's potential is the sum of its five rigid
+    sublattices (A, Ti, Oₓ, O_y, O_z), each shifted by a phase factor, and equals the engine's potential to 10⁻⁶.
+  * Thickness and tilt are those of the central column.
+  * The probe (semi-angle α, centred on −tilt) is focused on the central Ti column at the entrance surface.
+  * The waves after each layer are cached, so refining a deep layer re-uses the entrance part.
+* **`ExperimentInterpolator`.** The experimental pattern at a column centre is the bilinear interpolation of the
+  4 nearest probe positions (frames, descan centres and lattices).
+* **`refine_region`.** Column by column:
+  * thickness: the best of n−1, n, n+1 cells per layer;
+  * then a few least-squares iterations of tilt and the N layer displacements;
+  * displacements are regularized towards the mean of the 4 neighbouring columns;
+  * a tilt change is passed on to the neighbours, weighted by exp(−d²/(2σ²)) with σ = 1.5 cells;
+  * optionally the central disc is left out of χ² (`RefineOptions.exclude_central`).
+* **Cost.** One propagation through 9×9 columns and 80 nm (432×450 grid, 1200 slices) takes ~3 s; one column
+  (~50 propagations) ~2 min on one CPU core.
+* **Angular sampling.** The 9×9 supercell samples incident directions every 1.36 mrad. Interpolating the
+  detector pixels from that grid costs ~15–20% rms against dense plane waves of a perfect crystal (16×16: ~10%).
+
 ### Layer transfer matrices (`fit4dstem.transfer`)
 
 At a fixed layer thickness, a layer with displacement (u, w) acts linearly on the diffracted beams of each incident
