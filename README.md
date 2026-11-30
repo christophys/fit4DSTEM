@@ -155,6 +155,31 @@ stack. Summing them gives about 10⁸ counts per line without mixing the layers 
   computed only for that pattern's directions (a few minutes). It reports the χ² of one displacement vs. the
   layers and the correlations.
 
+### Differential QCBED and absorption
+
+Following Nakashima et al. (Science 331, 1583 (2011); the angular difference method of Nakashima & Muddle, PRB 81,
+115135 (2010)), the fits can be matched against the lateral gradient of the intensities dI/dθ as well. The gradient
+is insensitive to slowly varying inelastic and thermal diffuse scattering.
+
+* **Gradient weight λ** (fit options in the GUI, `FitOptions.gradient_weight`). The cost is
+  (1 − λ)·χ²(I) + λ·χ²(dI/dθ).
+  * The gradients are central differences (I(+1) − I(−1))/2 along x and y, between pixels of the same disc
+    (aperture ≥ 0.5), with Poisson σ² = (M₊ + M₋)/4.
+  * Scale and background are solved for the same combined criterion (`linear_scale_combined`).
+  * `PatternFitter.chi2_parts` reports both χ².
+* **Absorption factor κ = V′/V.**
+  * Fitted in the on-the-fly multislice fits (`depth.fit_depth_pattern(fit_absorption=True)`), with κ in
+    0–0.25.
+  * `Engine.set_absorption` keeps the elastic potentials and rebuilds only the transmission functions.
+  * The prefix cache of the slab propagator is keyed by κ.
+  * Library fits use the κ the library was built with (builder field "absorption").
+* **Depth layers.**
+  * `fit_depth_pattern` fits one displacement first, then N layers, both with the same freedom (κ, tilt
+    corrections of ±0.5 mrad, λ).
+  * `info` holds both model patterns (`M_single`, `M`) and χ²(I) and χ²(dI) of both stages.
+  * In the GUI (compare viewer): "depth layers" (1–8), "fit absorption" and "refine tilt". The result shows
+    experiment / one displacement / N layers with normalized residuals.
+
 ### Monotonic pixels first (steps 5, 6)
 
 A detector pixel belongs to one disc (fixed g) and one incident direction. Its excitation error s_g changes with

@@ -1028,6 +1028,12 @@ class App:
                                  tooltip="disc feature size (thin crystals: slowly varying discs, thick: fine detail) "
                                          "as an additional figure of merit: cost x (1 + weight ln²(L_model/L_data)); "
                                          "0 = off")
+        self.w_gradw = W.BoundedFloatText(value=0.0, min=0.0, max=1.0, step=0.1, description="gradient weight λ",
+                                          style=_S, layout=_LS(),
+                                          tooltip="differential QCBED (Nakashima et al. 2011): (1-λ) chi2 of the "
+                                                  "intensities + λ chi2 of their lateral gradients dI/dθ inside the "
+                                                  "discs; the gradients are insensitive to smooth inelastic / TDS "
+                                                  "background. 0 = intensities only")
         self.w_trange = W.Text(value="", description="thickness range (nm)", placeholder="min, max (e.g. from EELS)",
                                style=_S, layout=_LS(),
                                tooltip="restricts the fitted crystal thickness; empty: range of the libraries")
@@ -1139,8 +1145,12 @@ class App:
         self.w_cmp_full = W.Checkbox(value=False, description="whole pattern", indent=False)
         self.w_cmp_go = W.Button(description="show", icon="eye", layout=W.Layout(width="100px"))
         self.w_cmp_go.on_click(lambda _: self._compare())
-        self.w_cmp_dn = W.BoundedIntText(value=3, min=2, max=6, description="depth layers", style=_S,
+        self.w_cmp_dn = W.BoundedIntText(value=4, min=1, max=8, description="depth layers", style=_S,
                                          layout=W.Layout(width="200px"))
+        self.w_cmp_abs = W.Checkbox(value=True, description="fit absorption V'/V", indent=False,
+                                    layout=W.Layout(width="170px"))
+        self.w_cmp_tilt = W.Checkbox(value=True, description="refine tilt (±0.5 mrad)", indent=False,
+                                     layout=W.Layout(width="190px"))
         self.w_cmp_depth = W.Button(description="fit Ti displacement per depth layer", icon="align-justify",
                                     layout=W.Layout(width="300px"),
                                     tooltip="this pattern only (a few minutes): thickness and tilt of its fit, "
@@ -1209,7 +1219,7 @@ class App:
         acc_l.set_title(0, "layers: average patterns per line, fit per line")
         acc_l.selected_index = None
         cmp_box = W.VBox([W.HBox([self.w_cmp_src, self.w_cmp_a, self.w_cmp_b, self.w_cmp_full, self.w_cmp_go]),
-                          W.HBox([self.w_cmp_dn, self.w_cmp_depth]),
+                          W.HBox([self.w_cmp_dn, self.w_cmp_abs, self.w_cmp_tilt, self.w_cmp_depth]),
                           self.w_cmp_info, self.w_cmp_img])
         acc_c = W.Accordion(children=[cmp_box])
         acc_c.set_title(0, "compare data and fitted model (any pattern of the map, any line sum)")
@@ -1232,7 +1242,7 @@ class App:
             self.w_lib["SrTiO3"], W.HBox([self.w_lib_load]), self.w_lib_info, store_box, acc_b,
             W.HTML("<b>Fit</b> (thickness, tilt, Ti displacement u (in-plane) and w (growth), SrTiO3 fraction)"),
             W.HBox([self.w_mix, self.w_refl]), W.HBox([self.w_sbin, self.w_roi]),
-            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]), W.HBox([self.w_trange, self.w_fsw]),
+            W.HBox([self.w_seeds, self.w_passes]), W.HBox([self.w_threads, self.w_tstep]), W.HBox([self.w_trange, self.w_fsw]), self.w_gradw,
             W.HTML("<small>Recommended order: test fit → refine disc radius/edge (if no vacuum reference) → "
                    "refine distortion → full pass (tab 2) → fit map.</small>"),
             W.HBox([self.w_test_y, self.w_test_x, self.w_test]), W.HBox([self.w_ap, self.w_dm, self.w_fit]),
@@ -1662,7 +1672,8 @@ class App:
             tr = (v[0], v[1])
         return fm.FitOptions(mixture=self.w_mix.value and len(self.libs) > 1, gain=self.w_gain.value,
                              refine_lattice=self.w_refl.value, t_grid_step_nm=self.w_tstep.value, t_range=tr,
-                             feature_weight=max(0.0, float(self.w_fsw.value or 0)))
+                             feature_weight=max(0.0, float(self.w_fsw.value or 0)),
+                             gradient_weight=float(self.w_gradw.value or 0.0))
 
     def _make_model(self):
         if not self.libs:
@@ -2345,16 +2356,31 @@ class App:
         def work():
             red, p, fit, (iy, ix, ys, xs, b) = self._cmp_pattern()
             r = dp.fit_depth_pattern(red, fit.model, p, n_slabs=self.w_cmp_dn.value, log=self.log,
-                                     progress=self.job.progress, stop=self.job.stopped)
+                                     progress=self.job.progress, stop=self.job.stopped,
+                                     gradient_weight=float(self.w_gradw.value or 0.0),
+                                     fit_absorption=self.w_cmp_abs.value, fit_tilt=self.w_cmp_tilt.value)
             r.info.update(region=(ys, xs, b))
             self.depth_results.append(r)
             rows = "".join(f"<tr><td>{i + 1}</td><td>{a:.1f} ± {sa:.1f}</td><td>{w_:.1f} ± {sw:.1f}</td></tr>"
                            for i, ((a, w_), (sa, sw)) in enumerate(zip(r.params, r.sigma)))
+            i = r.info
             self.w_cmp_info.value = (
-                f"<small>depth layers of scan ({ys}, {xs}), {r.info['material']}, {r.info['thickness_nm']:.1f} nm "
-                f"(layer 1 = beam entrance): reduced chi2 {r.info['reduced_chi2_single']:.2f} (one displacement) -> "
-                f"{r.info['reduced_chi2']:.2f}, significance {r.significance():.0f} σ</small>"
+                f"<small>depth layers of scan ({ys}, {xs}), {i['material']}, {i['thickness_nm']:.1f} nm "
+                f"(layer 1 = beam entrance), λ = {i['gradient_weight']:.2f}: one displacement "
+                f"({i['single'][0]:.1f}, {i['single'][1]:.1f}) pm, κ {i['absorption_single']:.3f}: chi2(I) "
+                f"{i['chi2_I_single']:.2f}, chi2(dI) {i['chi2_grad_single']:.2f}; {r.n_slabs} layers, κ "
+                f"{i['absorption']:.3f}: chi2(I) {i['chi2_I']:.2f}, chi2(dI) {i['chi2_grad']:.2f}; significance "
+                f"{r.significance():.0f} σ</small>"
                 f"<table><tr><th>layer</th><th>u (pm)</th><th>w (pm)</th></tr>{rows}</table>")
+            shape = tuple(self.ds.det_shape)
+            imgs = []
+            for v in (red.y, i["M_single"], i["M"]):
+                a = np.zeros(int(np.prod(shape)))
+                a[red.geo.pix] = v
+                imgs.append(a.reshape(shape))
+            self.w_cmp_img.value = plots.compare_layers(*imgs, red.c if red.c is not None else self.cal.centre0,
+                                                        labels=("experiment", "one displacement",
+                                                                f"{r.n_slabs} depth layers"))
         self.job.run(work)
 
     def _depth(self):

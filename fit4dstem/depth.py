@@ -65,19 +65,21 @@ class SlabPropagator:
     def curves(self, segments):
         """segments: list of (n_cells, u, w).  Returns rocking curves [ng, nk, nk]."""
         eng, xp = self.eng, self.eng.xp
-        key = tuple((int(n), round(float(u), 5), round(float(w), 5)) for n, u, w in segments)
+        key = (round(float(eng.absorption), 7),) + tuple((int(n), round(float(u), 5), round(float(w), 5))
+                                                         for n, u, w in segments)
         start, psi = 0, None
-        for j in range(len(key), 0, -1):
+        for j in range(len(key), 1, -1):
             if key[:j] in self.cache:
-                start, psi = j, self.cache[key[:j]]
+                start, psi = j - 1, self.cache[key[:j]]
                 break
         if psi is None:
             psi = xp.ones((len(self.dirs), eng.nx, eng.ny), np.complex64)
-        for j in range(start, len(key)):
-            n, u, w = key[j]
+        segs = key[1:]
+        for j in range(start, len(segs)):
+            n, u, w = segs[j]
             psi = self._propagate(psi, n, u, w)
-            if j < len(key) - 1:
-                self.cache[key[:j + 1]] = psi
+            if j < len(segs) - 1:
+                self.cache[key[:j + 2]] = psi
                 while len(self.cache) > self.cache_size:
                     self.cache.pop(next(iter(self.cache)))
         F = xp.fft.fft2(psi, axes=(1, 2))
@@ -206,13 +208,19 @@ def fit_depth(patterns, model: fm.DetectorModel, material, n_slabs=2, thickness_
 
 
 def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None, regularization=0.02, max_nfev=15,
-                      sampling=None, log=None, progress=None, stop=None, fit_background=True):
+                      sampling=None, log=None, progress=None, stop=None, fit_background=True, gradient_weight=0.0,
+                      fit_absorption=False, absorption=None, absorption_range=(0.0, 0.25), fit_tilt=False,
+                      tilt_range_mrad=0.5, single_only=False, max_nfev_single=None):
     """Ti displacement in ``n_slabs`` equal slabs along the beam for ONE pattern (reduced pattern ``red``), with
-    thickness and tilt fixed at the single-displacement fit ``p`` (t, tilt x, tilt y, u, w[, f]).  The multislice
-    is computed only for the incident directions this pattern needs (a window around its tilt), so a fit takes
-    minutes.  The material is the one of the libraries that dominates (f_STO > 0.5: the second library).  The
-    first stage (all slabs equal) gives the reference cost of a single displacement; the result's significance()
-    is the square root of the cost reduction."""
+    the thickness fixed at the single-displacement fit ``p`` (t, tilt x, tilt y, u, w[, f]).  The multislice is
+    computed only for the incident directions this pattern needs (a window around its tilt).
+
+    gradient_weight: lambda of the combined criterion (1 - lambda) chi2(I) + lambda chi2(dI/dtheta) (differential
+    QCBED); fit_absorption: the absorption factor kappa = V'/V is fitted (start: ``absorption`` or the library's);
+    fit_tilt: small tilt corrections (+-tilt_range_mrad) are fitted.  The first stage (all slabs equal: a single
+    displacement, with the same absorption / tilt freedom) gives the reference; the result's significance() is the
+    square root of the cost reduction.  info holds the model intensities of both stages (M_single, M) and the
+    reduced chi2 of intensities and gradients."""
     p = np.asarray(p, float)
     t_nm, tx, ty, u0, w0 = p[:5]
     f = p[5] if len(p) > 5 else None
@@ -222,58 +230,129 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
     lib = model.libs[material]
     meta = lib.meta
     mat = cr.Material(**meta["material"])
+    kap0 = float(absorption if absorption is not None else meta.get("absorption", 0.0))
     eng = ms.Engine(mat, meta["zone"], meta["energy_eV"], sampling or meta.get("sampling", 0.08),
-                    meta.get("slices_per_cell"), meta.get("debye_waller_B"), meta.get("absorption", 0.0), "cpu")
+                    meta.get("slices_per_cell"), meta.get("debye_waller_B"), kap0, "cpu")
     step = float(lib.k[1] - lib.k[0])
     # directions relative to the crystal: pixel direction - tilt, i.e. a window centred on -tilt; on that window
-    # the pixel at direction k sits at k (relative to the window centre)
+    # the pixel at direction k sits at k (relative to the window centre); fitted tilt corrections shift it
     kx, ky = red.geo.kx, red.geo.ky
-    R = float(np.max(np.hypot(kx, ky))) + step
+    need = red.geo.ap > 0.01                       # directions are only needed where the disc aperture is open
+    R = float(np.max(np.hypot(kx[need], ky[need]))) + step + (tilt_range_mrad if fit_tilt else 0.0)
     k_axis = np.arange(-np.ceil(R / step) * step, np.ceil(R / step) * step + 1e-9, step)
     prop = SlabPropagator(eng, k_axis, model.hk, R, centre=(-tx, -ty))
     n_total = int(round(t_nm * 10 / eng.Lz))
     N = int(n_slabs)
+    lam = float(gradient_weight or 0.0)
+    pairs = fm.gradient_pairs(red.geo, model.cal.det_shape)
     ya = fm._anscombe(red.y)
     t0 = time.time()
+    n_extra = (1 if fit_absorption else 0) + (2 if fit_tilt else 0)
 
-    def residual(q):
-        par = q.reshape(N, 2)
-        segs, _ = slab_segments(n_total, par, [1.0] * N)
+    def split(q, n):
+        par = np.asarray(q[:2 * n]).reshape(n, 2)
+        j = 2 * n
+        kap = kap0
+        if fit_absorption:
+            kap = q[j] / 100.0            # fitted in percent (numerical steps)
+            j += 1
+        dt = (q[j], q[j + 1]) if fit_tilt else (0.0, 0.0)
+        return par, kap, dt
+
+    def model_of(q, n):
+        par, kap, dt = split(q, n)
+        eng.set_absorption(kap)
+        segs, _ = slab_segments(n_total, par, [1.0] * n)
         C = prop.curves(segs)
-        I = ms.sample_curves(C, k_axis, red.geo.gi, kx, ky) * red.geo.ap
-        _, _, M = fm.linear_scale(I, red.B, red.y, fit_background)
-        reg = np.sqrt(regularization) * (par - par.mean(0)).ravel()
+        # a tilt correction d moves the pixel directions relative to the crystal by -d
+        I = ms.sample_curves(C, k_axis, red.geo.gi, kx - dt[0], ky - dt[1]) * red.geo.ap
+        _, _, M = fm.linear_scale_combined(I, red.B, red.y, pairs, lam, fit_background)
+        return M, par
+
+    def residual(q, n):
+        M, par = model_of(q, n)
+        r = ya - fm._anscombe(M)
+        if lam:
+            rg = fm.gradient_residuals(red.y, M, *pairs)
+            r = np.concatenate([np.sqrt(1 - lam) * r, np.sqrt(lam) * rg])
+        reg = np.sqrt(regularization) * (par - par.mean(0)).ravel() if n > 1 else np.zeros(0)
         if progress:
-            progress(min(0.99, prop.n_runs / (max_nfev * (2 * N + 1) + 3)), f"depth fit: {prop.n_runs} multislice "
-                     f"runs, {time.time() - t0:.0f} s")
+            progress(min(0.99, prop.n_runs / (max_nfev * (2 * N + n_extra + 3) + 3)),
+                     f"depth fit: {prop.n_runs} multislice runs, {time.time() - t0:.0f} s")
         if stop and stop():
             raise InterruptedError("stopped")
-        return np.concatenate([ya - fm._anscombe(M), reg])
+        return np.concatenate([r, reg])
 
-    lo, hi = np.full(2 * N, -60.0), np.full(2 * N, 60.0)
-    s1 = least_squares(lambda q: residual(np.tile(q, N)), np.clip([u0, w0], -59, 59), bounds=(lo[:2], hi[:2]),
-                       diff_step=np.full(2, 0.02), x_scale=5.0, max_nfev=max_nfev, method="trf")
+    def bounds(n):
+        lo, hi = [-60.0] * (2 * n), [60.0] * (2 * n)
+        if fit_absorption:
+            lo.append(100 * absorption_range[0])
+            hi.append(100 * absorption_range[1])
+        if fit_tilt:
+            lo += [-tilt_range_mrad] * 2
+            hi += [tilt_range_mrad] * 2
+        return np.array(lo), np.array(hi)
+
+    def extras():
+        e = []
+        if fit_absorption:
+            e.append(float(np.clip(100 * kap0, 100 * absorption_range[0], 100 * absorption_range[1])))
+        if fit_tilt:
+            e += [0.0, 0.0]
+        return e
+
+    def parts(M):
+        r = ya - fm._anscombe(M)
+        rg = fm.gradient_residuals(red.y, M, *pairs)
+        return float(r @ r) / max(len(r) - 2, 1), float(rg @ rg) / max(len(rg) - 2, 1)
+    xs = np.array([1.0, 1.0] + ([1.0] if fit_absorption else []) + ([0.3, 0.3] if fit_tilt else []))
+    q1 = np.concatenate([np.clip([u0, w0], -59, 59), extras()])
+    lo1, hi1 = bounds(1)
+    s1 = least_squares(lambda q: residual(q, 1), np.clip(q1, lo1 + 1e-9, hi1 - 1e-9), bounds=(lo1, hi1),
+                       diff_step=np.full(len(q1), 0.02), x_scale=5.0 * xs, max_nfev=max_nfev_single or max_nfev,
+                       method="trf")
     cost_single = float(2 * s1.cost)
-    q0 = np.tile(s1.x, N)
-    sol = least_squares(residual, q0, bounds=(lo, hi), diff_step=np.full(2 * N, 0.02), x_scale=5.0,
-                        max_nfev=max_nfev, method="trf")
+    M1, _ = model_of(s1.x, 1)
+    c1 = parts(M1)
+    par1, kap1, dt1 = split(s1.x, 1)
+    if single_only or N == 1:
+        sol, Mn, q_n, cn = s1, M1, s1.x, c1
+        N = 1
+    else:
+        q0 = np.concatenate([np.tile(s1.x[:2], N), s1.x[2:]])
+        lo, hi = bounds(N)
+        sol = least_squares(lambda q: residual(q, N), q0, bounds=(lo, hi), diff_step=np.full(len(q0), 0.02),
+                            x_scale=5.0 * np.concatenate([np.ones(2 * N), xs[2:]]), max_nfev=max_nfev, method="trf")
+        q_n = sol.x
+        Mn, _ = model_of(q_n, N)
+        cn = parts(Mn)
     J = sol.jac
-    chi = 2 * sol.cost / max(len(red.y) - 2 * N, 1)
+    npar = len(q_n)
+    nres = len(J)
+    chi = 2 * sol.cost / max(nres - npar, 1)
     cov = np.linalg.pinv(J.T @ J) * max(1.0, chi)
     sig = np.sqrt(np.clip(np.diag(cov), 0, None))
     dd = np.sqrt(np.clip(np.diag(cov), 1e-30, None))
-    par = sol.x.reshape(N, 2)
+    par, kap, dt = split(q_n, N)
     _, edges = slab_segments(n_total, par, [1.0] * N)
     P = cr.polarization(mat, meta["zone"], par[:, 0], par[:, 1])
-    res = DepthResult(N, par, sig.reshape(N, 2), edges.tolist(), cov / np.outer(dd, dd), float(2 * sol.cost),
+    j = 2 * N
+    sig_kap = sig[j] / 100.0 if fit_absorption else None
+    res = DepthResult(N, par, sig[:2 * N].reshape(N, 2), edges.tolist(), cov / np.outer(dd, dd), float(2 * sol.cost),
                       cost_single, len(red.y), P,
                       dict(thickness_nm=float(t_nm), tilt=(float(tx), float(ty)), material=material,
                            n_cells=n_total, multislice_runs=prop.n_runs, directions=len(prop.dirs),
-                           seconds=time.time() - t0, single=(float(s1.x[0]), float(s1.x[1])),
-                           reduced_chi2_single=cost_single / max(len(red.y) - 2, 1), reduced_chi2=chi))
+                           seconds=time.time() - t0, single=(float(par1[0, 0]), float(par1[0, 1])),
+                           gradient_weight=lam, absorption=float(kap), absorption_sigma=sig_kap,
+                           absorption_single=float(kap1), tilt_correction=tuple(float(v) for v in dt),
+                           tilt_correction_single=tuple(float(v) for v in dt1),
+                           reduced_chi2_single=cost_single / max(nres - len(s1.x) - (2 * N - 2), 1),
+                           reduced_chi2=chi, chi2_I_single=c1[0], chi2_grad_single=c1[1], chi2_I=cn[0],
+                           chi2_grad=cn[1], M_single=M1.astype(np.float32), M=Mn.astype(np.float32)))
     if log:
-        log(f"depth fit ({N} slabs, {material}, {t_nm:.1f} nm): {prop.n_runs} multislice runs, "
-            f"{time.time() - t0:.0f} s; single ({s1.x[0]:.1f}, {s1.x[1]:.1f}) pm; slabs (entrance first): "
-            + "; ".join(f"({a:.1f}+-{sa:.1f}, {b:.1f}+-{sb:.1f})" for (a, b), (sa, sb) in zip(par, res.sigma))
-            + f"; reduced chi2 {res.info['reduced_chi2_single']:.2f} -> {chi:.2f}")
+        log(f"depth fit ({N} slabs, {material}, {t_nm:.1f} nm, lambda {lam:.2f}): {prop.n_runs} multislice runs, "
+            f"{time.time() - t0:.0f} s; single ({par1[0, 0]:.1f}, {par1[0, 1]:.1f}) pm, kappa {kap1:.3f}; slabs "
+            "(entrance first): " + "; ".join(f"({a:.1f}+-{sa:.1f}, {b:.1f}+-{sb:.1f})"
+                                             for (a, b), (sa, sb) in zip(par, res.sigma))
+            + f"; kappa {kap:.3f}; chi2(I) {c1[0]:.2f} -> {cn[0]:.2f}, chi2(dI) {c1[1]:.2f} -> {cn[1]:.2f}")
     return res
