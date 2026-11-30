@@ -103,8 +103,30 @@ class Engine:
     def atoms(self, u_pm=0.0, w_pm=0.0):
         return cr.zone_cell(self.mat, self.zone, u_pm, w_pm)
 
+    def set_absorption(self, absorption):
+        """Change the absorptive potential V' = absorption * V (the elastic potentials are kept, only the
+        transmission functions are rebuilt)."""
+        a = float(absorption)
+        if a != self.absorption:
+            self.absorption = a
+            self._tcache.clear()
+
     def slice_potentials(self, u_pm=0.0, w_pm=0.0):
         """Projected potentials of the slices (ns, nx, ny) in V*A (complex if absorption > 0)."""
+        key = (round(float(u_pm), 6), round(float(w_pm), 6))
+        vc = getattr(self, "_vcache", None)
+        if vc is None:
+            vc = self._vcache = {}
+        v = vc.get(key)
+        if v is None:
+            v = vc[key] = self._real_potentials(u_pm, w_pm)
+            if len(vc) > 64:
+                vc.pop(next(iter(vc)))
+        if self.absorption:
+            return v * (1 + 1j * self.absorption)
+        return v
+
+    def _real_potentials(self, u_pm=0.0, w_pm=0.0):
         at = self.atoms(u_pm, w_pm)
         pos = at.get_positions()
         sym = at.get_chemical_symbols()
@@ -128,10 +150,7 @@ class Engine:
                     V += fz[:, None, None] * G[None]
         V *= KAPPA_V
         v = np.fft.ifft2(V, axes=(1, 2)) * (self.nx * self.ny) / area
-        v = v.real
-        if self.absorption:
-            return v * (1 + 1j * self.absorption)
-        return v
+        return v.real
 
     def transmission(self, u_pm=0.0, w_pm=0.0):
         key = (round(float(u_pm), 6), round(float(w_pm), 6))

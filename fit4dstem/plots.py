@@ -186,6 +186,32 @@ def compare_detail(data, model, centre, half=40, title=""):
     return compare(np.asarray(data)[sl], np.asarray(model)[sl], title=title)
 
 
+def compare_layers(data, model1, model2, centre, half=46, labels=("experiment", "model 1", "model 2"),
+                   title=""):
+    """Experiment, two models and their normalized residuals (data - model) / sqrt(model), cropped around the
+    beam (+-half pixels)."""
+    cy, cx = int(round(centre[0])), int(round(centre[1]))
+    ny, nx = data.shape
+    sl = (slice(max(0, cy - half), min(ny, cy + half + 1)), slice(max(0, cx - half), min(nx, cx + half + 1)))
+    D, M1, M2 = (np.asarray(a, float)[sl] for a in (data, model1, model2))
+    v = np.percentile(np.sqrt(np.clip(D, 0, None)), 99.5)
+    fig, axs = plt.subplots(2, 3, figsize=(10, 6.6))
+    for ax, im, t in zip(axs[0], (D, M1, M2), labels):
+        ax.imshow(np.sqrt(np.clip(im, 0, None)), cmap="inferno", vmin=0, vmax=v)
+        ax.set_title(t + " (sqrt)", fontsize=9)
+    axs[1, 0].axis("off")
+    for ax, M, t in zip(axs[1, 1:], (M1, M2), labels[1:]):
+        r = np.where(M > 0, (D - M) / np.sqrt(np.maximum(M, 1)), np.nan)
+        im = ax.imshow(r, cmap="RdBu_r", vmin=-4, vmax=4)
+        ax.set_title(f"(exp. - {t}) / sqrt", fontsize=9)
+    fig.colorbar(im, ax=axs[1, 1:], shrink=0.8)
+    for ax in axs.ravel():
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.suptitle(title, fontsize=9)
+    return png(fig)
+
+
 def dislocation_map(diffuse, residual, mask, counts):
     """Diffuse ratio, the same minus the profile along the layers, and the dislocation candidates."""
     fig, axs = plt.subplots(1, 3, figsize=(13, 4.3))

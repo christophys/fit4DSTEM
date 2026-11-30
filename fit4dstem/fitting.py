@@ -343,6 +343,77 @@ def linear_scale(I, B, y, fit_background=True, n_iter=3):
     return s, b, M
 
 
+def gradient_pairs(geo, det_shape, min_ap=0.5):
+    """Central-difference pairs for the lateral intensity gradient (differential QCBED, Nakashima & Muddle 2010;
+    Nakashima et al., Science 331, 1583 (2011)): indices (a, b) into the pattern's pixels such that pixel a is the
+    +1 and pixel b the -1 neighbour (along x, then along y) of a pixel, both inside the same disc (aperture weight
+    >= min_ap).  dI/dtheta at that pixel is (I[a] - I[b]) / 2.  Cached on the geometry."""
+    key = (tuple(det_shape), float(min_ap))
+    c = getattr(geo, "_gpairs", None)
+    if c is not None and c[0] == key:
+        return c[1], c[2]
+    pix = np.asarray(geo.pix, np.int64)
+    ny, nx = det_shape
+    order = np.argsort(pix)
+    sp = pix[order]
+
+    def lookup(q):
+        j = np.clip(np.searchsorted(sp, q), 0, len(sp) - 1)
+        return np.where(sp[j] == q, order[j], -1)
+    col = pix % nx
+    A, Bi = [], []
+    for d, edge in ((1, (col > 0) & (col < nx - 1)), (nx, (pix >= nx) & (pix < (ny - 1) * nx))):
+        ip, im = lookup(pix + d), lookup(pix - d)
+        ok = edge & (ip >= 0) & (im >= 0)
+        ok[ok] &= (geo.gi[ip[ok]] == geo.gi[ok]) & (geo.gi[im[ok]] == geo.gi[ok])
+        ok[ok] &= (geo.ap[ip[ok]] >= min_ap) & (geo.ap[im[ok]] >= min_ap)
+        A.append(ip[ok])
+        Bi.append(im[ok])
+    a, b = np.concatenate(A), np.concatenate(Bi)
+    try:
+        geo._gpairs = (key, a, b)
+    except AttributeError:
+        pass
+    return a, b
+
+
+def gradient_residuals(y, M, a, b):
+    """(dI_data - dI_model) / sigma for the central differences of the pairs (a, b); Poisson sigma of the
+    difference from the model, sigma^2 = (M_a + M_b) / 4."""
+    gd = 0.5 * (y[a] - y[b])
+    gm = 0.5 * (M[a] - M[b])
+    return (gd - gm) / np.sqrt(np.maximum(0.25 * (M[a] + M[b]), 0.25))
+
+
+def linear_scale_combined(I, B, y, pairs, lam, fit_background=True, n_iter=3):
+    """Scale s and background b of y ~ s I + b B minimizing (1 - lam) * intensity chi2 + lam * gradient chi2
+    (Poisson weights; the gradient rows are the central differences of the pairs).  lam = 0: linear_scale."""
+    if not lam or pairs is None or len(pairs[0]) == 0:
+        return linear_scale(I, B, y, fit_background, n_iter)
+    a, b_ = pairs
+    s, b, M = linear_scale(I, B, y, fit_background, 1)
+    Bv = np.zeros_like(I) if B is None else B
+    for _ in range(n_iter):
+        wi = (1.0 - lam) / np.maximum(M, 1.0)
+        wg = lam / np.maximum(0.25 * (M[a] + M[b_]), 0.25)
+        dI, dB, dy = 0.5 * (I[a] - I[b_]), 0.5 * (Bv[a] - Bv[b_]), 0.5 * (y[a] - y[b_])
+        if fit_background and B is not None and np.any(B > 0):
+            A = np.array([[np.sum(wi * I * I) + np.sum(wg * dI * dI), np.sum(wi * I * Bv) + np.sum(wg * dI * dB)],
+                          [np.sum(wi * I * Bv) + np.sum(wg * dI * dB), np.sum(wi * Bv * Bv) + np.sum(wg * dB * dB)]])
+            r = np.array([np.sum(wi * I * y) + np.sum(wg * dI * dy), np.sum(wi * Bv * y) + np.sum(wg * dB * dy)])
+            try:
+                s, b = np.linalg.solve(A, r)
+            except np.linalg.LinAlgError:
+                pass
+            s, b = max(s, 1e-12), max(b, 0.0)
+        else:
+            s = max((np.sum(wi * I * (y - Bv)) + np.sum(wg * dI * (dy - dB))) /
+                    max(np.sum(wi * I * I) + np.sum(wg * dI * dI), 1e-30), 1e-12)
+            b = 1.0
+        M = s * I + b * Bv
+    return s, b, M
+
+
 @dataclass
 class FitOptions:
     mixture: bool = False          # fit the SrTiO3 fraction (needs two libraries)
@@ -360,6 +431,8 @@ class FitOptions:
     fixed_uw: tuple = None         # (u, w) pm: the Ti displacement is not fitted (e.g. tilt + thickness first)
     feature_weight: float = 0.0    # weight of the disc feature-size figure of merit (0: not used)
     prior_weight: float = 0.0      # weight of a reference set on the pattern (red._prior), e.g. neighbour smoothness
+    gradient_weight: float = 0.0   # lambda: (1 - lambda) * intensity + lambda * lateral-gradient chi2 (differential
+    #                                QCBED, Nakashima et al. 2011; removes most of the smooth inelastic/TDS signal)
 
 
 class PatternFitter:
@@ -393,8 +466,38 @@ class PatternFitter:
                                                                                (tx, ty))):
             curves = self._curves(red, p)
         I = self.model.render(curves, red.geo, (tx, ty), f)
-        s, b, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
+        s, b, M = self._scale(red, I)
         return M, s, b
+
+    def _pairs(self, red):
+        return gradient_pairs(red.geo, self.model.cal.det_shape) if self.opt.gradient_weight else None
+
+    def _scale(self, red, I):
+        return linear_scale_combined(I, red.B, red.y, self._pairs(red), self.opt.gradient_weight,
+                                     self.opt.fit_background)
+
+    def _resvec(self, red, M, y_a=None):
+        """Weighted residual vector: Anscombe intensity residuals (x sqrt(1 - lambda)) followed by the lateral
+        gradient residuals (x sqrt(lambda)); pixel weights red._w apply to both."""
+        lam = float(self.opt.gradient_weight or 0.0)
+        y_a = _anscombe(red.y) if y_a is None else y_a
+        sw = self._sqrt_w(red)
+        r = (y_a - _anscombe(M)) * sw
+        if not lam:
+            return r
+        a, b = self._pairs(red)
+        rg = gradient_residuals(red.y, M, a, b)
+        if not np.isscalar(sw):
+            rg = rg * 0.5 * (sw[a] + sw[b])
+        return np.concatenate([np.sqrt(1.0 - lam) * r, np.sqrt(lam) * rg])
+
+    def chi2_parts(self, red, p):
+        """Reduced chi2 of the intensities and of the lateral gradients (unweighted)."""
+        M, _, _ = self.predict(red, p)
+        r = _anscombe(red.y) - _anscombe(M)
+        a, b = gradient_pairs(red.geo, self.model.cal.det_shape)
+        rg = gradient_residuals(red.y, M, a, b)
+        return float(r @ r) / max(len(r) - self.nparam, 1), float(rg @ rg) / max(len(rg) - self.nparam, 1)
 
     def _fs_factor(self, red, M):
         """sqrt(1 + weight * ln(L_model / L_data)^2): the feature size of the discs (see :func:`feature_size`) as an
@@ -435,14 +538,12 @@ class PatternFitter:
 
     def cost(self, red, p):
         M, _, _ = self.predict(red, p)
-        r = (_anscombe(red.y) - _anscombe(M)) * self._sqrt_w(red) * (self._fs_factor(red, M) *
-                                                                    self._prior_factor(red, p))
+        r = self._resvec(red, M) * (self._fs_factor(red, M) * self._prior_factor(red, p))
         return float(r @ r)
 
     def residuals(self, red, p, curves=None):
         M, _, _ = self.predict(red, p, curves)
-        return (_anscombe(red.y) - _anscombe(M)) * self._sqrt_w(red) * (self._fs_factor(red, M) *
-                                                                       self._prior_factor(red, p))
+        return self._resvec(red, M) * (self._fs_factor(red, M) * self._prior_factor(red, p))
 
     def chi2(self, red, p):
         """Reduced chi^2 (Anscombe residuals, without the feature-size factor) and the feature sizes (data,
@@ -534,8 +635,8 @@ class PatternFitter:
         for tx, ty in tilts:
             for f in fr:
                 I = self.model.render(cv, red.geo, (tx, ty), f)
-                _, _, M = linear_scale(I, red.B, red.y, self.opt.fit_background)
-                r = (y_a - _anscombe(M)) * self._sqrt_w(red)
+                _, _, M = self._scale(red, I)
+                r = self._resvec(red, M, y_a)
                 q = [t, tx, ty, u, w] + ([] if f is None else [f])
                 out.append((float(r @ r) * (self._fs_factor(red, M) * self._prior_factor(red, q)) ** 2, q))
         return out

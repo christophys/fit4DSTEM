@@ -277,3 +277,57 @@ def test_binned_pipeline_with_monotonic_weights(libs, tmp_path):
     assert np.all(np.abs(bins["P"][:, 3] - 10.0) < 4.0), bins["P"][:, 3]
     assert R.done.all() and R.params.shape[:2] == shape
     assert np.median(np.abs(R.params[..., 3] - 10.0)) < 4.0 and np.median(np.abs(R.params[..., 4] + 8.0)) < 4.0
+
+
+def _synthetic_pattern(libs, t_nm=12.0, u=12.0, w=-6.0):
+    shape = (3, 3)
+    T = syn.truth_fields(shape, t_range_nm=(t_nm, t_nm), amp_pm=0.0, tilt_amp_mrad=0.0)
+    T["u_pm"][:] = u
+    T["w_pm"][:] = w
+    S = syn.make_dataset(libs, scan_shape=shape, det_shape=(96, 96), mrad_per_px=0.6, alpha_mrad=3.0, dose=2e6,
+                         descan_px=(0.0, 0.0), descan_quad_px=0.0, field_mrad=0.0, truth=T)
+    pos = fio.coarse_positions(shape, 3)
+    fr = np.array([S["data"][p] for p in pos])
+    cal = calm.initial_calibration(fr)
+    calm.coarse_calibration(fr, pos, cal, distortion_order=3)
+    best = min(calm.zone_candidates(cal.G0, libs["BaTiO3"].g[np.hypot(*libs["BaTiO3"].g.T) < 0.4]),
+               key=lambda c: np.abs(c["M"] - S["M0"]).sum())
+    cal.B_cry = best["B"]
+    cal.mrad_per_px = cr.wavelength_A(60e3) * 1e3 / best["px_per_invA"]
+    cal.radius_px, cal.edge_px = 3.0 / 0.6, 0.8
+    calm.apply_interpolated(cal, shape)
+    model = fm.DetectorModel({"BaTiO3": libs["BaTiO3"]}, cal)
+    red = fm.reduce_frame(S["data"][1, 1].astype(float), cal.centre_map[1, 1], cal.G_map[1, 1], model)
+    return model, red
+
+
+def test_depth_fit_absorption_gradient(libs):
+    """Single pattern, 2 equally thick depth layers with free absorption, tilt correction and the gradient
+    criterion: the absorption of the simulation (0.03) is found from a start at 0, chi2 does not get worse."""
+    from fit4dstem import depth as dp
+    model, red = _synthetic_pattern(libs)
+    r = dp.fit_depth_pattern(red, model, [12.0, 0.0, 0.0, 12.0, -6.0], n_slabs=2, gradient_weight=0.5,
+                             fit_absorption=True, absorption=0.0, fit_tilt=True, max_nfev=6)
+    assert abs(r.info["absorption"] - 0.03) < 0.02, r.info["absorption"]
+    assert r.info["chi2_I"] <= r.info["chi2_I_single"] * 1.05
+    assert r.info["M"].shape == red.y.shape and np.isfinite(r.info["chi2_grad"])
+    assert r.boundaries_cells[1] * 2 == r.boundaries_cells[2] == r.info["n_cells"]      # equal layers
+
+
+def test_transfer_matrix_layer_fit(libs):
+    """Layer transfer matrices (precomputed (u, w) grid, products for the stack) recover the displacement of a
+    synthetic pattern."""
+    from fit4dstem import transfer as tr
+    model, red = _synthetic_pattern(libs)
+    lib = libs["BaTiO3"]
+    meta = lib.meta
+    eng = ms.Engine(cr.Material(**meta["material"]), meta["zone"], meta["energy_eV"], meta.get("sampling", 0.12),
+                    meta.get("slices_per_cell"), meta.get("debye_waller_B"), meta.get("absorption", 0.0), "cpu")
+    step = float(lib.k[1] - lib.k[0])
+    k, mask, dirs = tr.window_for(red, model, (0.0, 0.0), step)
+    n_total = int(round(12.0 * 10 / eng.Lz))
+    lt = tr.LayerTransfer(eng, dirs, model.hk, n_total // 2, g_max_inv_A=1.5)
+    lt.precompute([0.0, 10.0, 20.0, 30.0], [-20.0, -10.0, 0.0, 10.0])
+    out = tr.fit_layers_transfer(red, model, [12.0, 0.0, 0.0, 5.0, 0.0], lt, k, mask, 2, max_nfev=15)
+    assert abs(out["single"][0] - 12.0) < 3.0 and abs(out["single"][1] + 6.0) < 3.0, out["single"]
+    assert out["chi2_I"] <= out["chi2_I_single"] * 1.05
