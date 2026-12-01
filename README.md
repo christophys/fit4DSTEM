@@ -212,6 +212,66 @@ is insensitive to slowly varying inelastic and thermal diffuse scattering.
 * **Angular sampling.** The 9×9 supercell samples incident directions every 1.36 mrad. Interpolating the
   detector pixels from that grid costs ~15–20% rms against dense plane waves of a perfect crystal (16×16: ~10%).
 
+### Parametrized ptychographic refinement (`fit4dstem.ptycho`)
+
+After Diederichs et al. (Nat. Commun. 15, 101 (2024)): the potential of the supercell is built from atom positions,
+which are functions of a few physical parameters per column. The gradients of the misfit with respect to all of
+them come from back-propagating the wave through the multislice (adjoint method, as automatic differentiation
+does).
+
+* **Atoms.** R = C + (1 + ε)·r_ref + D_tag·(u, w)_layer per column, with ε the 2D strain tensor (εxx along the
+  layers, εyy along the growth direction, εxy).
+  * The box of n_sc cells is scaled by the normal strain of the central column; the other columns' strain acts
+    on their atoms.
+  * SrTiO3 columns start contracted to their own lattice (εyy = −3.1%).
+  * Slice potentials are built directly in reciprocal space: Σ_groups F_group(q)·Σ_atoms e^(−2πi q·R), with Peng
+    factors, Debye–Waller damping and erf integration along the beam.
+* **Tilt.** A phase ramp e^(2πik·r) on the incident probe and the opposite ramp on the exit wave. On the periodic
+  grid this is done exactly by propagating the envelope with the Fresnel propagator at q + k (the tilted
+  propagator of the paper; no discontinuity at the box edge; tested against explicit ramps).
+* **Thickness.** In single unit cells, added in turn to layers 1, 2, …, N, 1, … (`layer_sizes`).
+* **Gradients.**
+  * The adjoint wave dL/dψ* is propagated back slice by slice; the forward waves are recomputed cell by cell
+    from checkpoints.
+  * Its overlap with the forward wave gives the potential sensitivity of every slice.
+  * That sensitivity is projected onto the atom positions (one matrix product per group), and by the chain rule
+    onto (u, w) of every column and layer.
+  * The tilt gradient comes from the derivative of the propagators. It is equivalent to the phase-ramp
+    sensitivity of the back-propagated wave at the entrance plane minus that at the exit plane.
+  * Tested against finite differences.
+* **Per probe position** (column centre, experiment interpolated from the 4 nearest probe positions):
+  * thickness ±1 cell;
+  * L-BFGS with adjoint gradients on the layer displacements of the 3×3 columns around the probe and on the
+    tilt, with neighbour-mean regularization and a tilt prior;
+  * one damped Gauss–Newton step on the central column's strain (finite differences), with a prior around the
+    material's lattice;
+  * the tilt change spreads to the neighbours with a Gaussian (σ = 1.5 cells).
+* **Cost.** About 9 gradient evaluations of ~11 s each per probe position (432×450 grid, 205 cells, 6 slices
+  per cell, 2 cores): ~3.5 min.
+* **Strain only acts through dynamical scattering.** Disc positions on the detector are already matched by the
+  calibration (measured local disc lattice), so strain changes only the excitation errors and the structure.
+
+### Several epochs, intermixing, GPU clusters
+
+* **Epochs.** `ptycho.refine_epochs` makes several sweeps over the columns, alternating the direction. After every
+  sweep all columns are evaluated with the current model, giving χ² per epoch and the rms parameter changes.
+* **Intermixing.** The A site keeps its position, but Ba and Sr are swapped.
+  * `intermixing_profile` sets the Sr fraction per column: the SrTiO3 layers broadened along the growth
+    direction, 10–90% over one unit cell, so a column half a cell from an interface has 90% / 10%.
+  * In mixed columns every unit cell along the beam is Ba or Sr by a random (reproducible) draw. To keep this
+    affordable, K configurations per layer (default 5) alternate cell by cell.
+  * The adjoint gradients include this.
+* **GPU clusters (`fit4dstem.hpc`).** `PtychoSupercell(backend="gpu")` keeps waves, potentials and gradients on an
+  NVIDIA GPU (cupy); parameters and optimizer stay on the host.
+  * `export_job` writes a job folder (and .tar.gz) with config.json, the initial 3D model, the calibration,
+    geometry-only libraries (a few kB instead of 0.5 GB) and run.slurm. The GUI has a button for it in the layers
+    panel.
+  * The region's columns are cut into tiles coloured like a checkerboard. Each epoch is two `srun` phases (one
+    colour each), each followed by a merge, then an evaluation (history.json).
+  * Tasks are spread over GPUs and nodes, optionally several per A100 through CUDA MPS.
+  * `python -m fit4dstem.hpc benchmark config.json` measures the seconds per probe position on the cluster.
+    `run-local` runs the whole job without SLURM.
+
 ### Layer transfer matrices (`fit4dstem.transfer`)
 
 At a fixed layer thickness, a layer with displacement (u, w) acts linearly on the diffracted beams of each incident

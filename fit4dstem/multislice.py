@@ -307,6 +307,14 @@ class Library:
             return cls(f["rocking_curves"][()], f["u_pm"][()], f["w_pm"][()], f["cells"][()], f["hk"][()],
                        f["g_inv_A"][()], f["k_mrad"][()], json.loads(f.attrs["meta"]))
 
+    def geometry_only(self):
+        """A copy without the rocking curves (reflections, g vectors, direction axis, metadata): enough for the
+        detector geometry (fitting.DetectorModel, reduce_frame) of the supercell / ptychographic refinements,
+        a few kB instead of the full library."""
+        meta = dict(self.meta, geometry_only=True)
+        data = np.zeros((1, 1, 1, len(self.hk), 2, 2), np.float16)
+        return Library(data, self.u[:1], self.w[:1], self.cells[:1], self.hk, self.g, self.k, meta)
+
     @property
     def thickness_nm(self):
         return self.cells * self.Lz / 10
