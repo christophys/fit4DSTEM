@@ -724,7 +724,7 @@ EPOCH_SLURM = """#!/bin/bash
 #SBATCH --partition={partition}
 #SBATCH --nodes={nodes}
 #SBATCH --ntasks-per-node={tasks_per_node}
-#SBATCH --gres=gpu:{gpus_per_node}
+#SBATCH --gres=gpu:{gres_type}{gpus_per_node}
 #SBATCH --cpus-per-task={cpus_per_task}
 #SBATCH --mem-per-cpu={mem_per_cpu}
 #SBATCH --time={time}
@@ -784,9 +784,9 @@ layers, supercell {n_sc} x {n_sc} columns.  Plan ({n_epochs} epochs; `python -m 
 Setup (once): put the data set at `{dataset}` (relative to this folder), create the Python environment
 (`env_setup` in config.json / the two scripts), e.g.
 
-    module load cuda/12   (if the cluster uses modules)
+    module load python/3.12.3 cuda/12.9.0      (Python >= 3.10 and CUDA 12; module names of the HU cluster)
     python -m venv ~/venvs/fit4dstem && source ~/venvs/fit4dstem/bin/activate
-    pip install "git+https://github.com/christophys/fit4DSTEM@{branch}" cupy-cuda12x
+    pip install fit4dstem-*.whl cupy-cuda12x   (or "git+https://github.com/christophys/fit4DSTEM@{branch}")
 
 Speed check on one GPU (seconds per probe position):  python -m fit4dstem.hpc benchmark config.json
 Start / resume:      ./submit.sh                (skips finished epochs, continues an interrupted one)
@@ -807,8 +807,10 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
     os.makedirs(job_dir, exist_ok=True)
     sl = dict(nodes=3, gpus_per_node=2, tasks_per_gpu=4, partition="gpu_a100", cpus_per_task=2, mem_per_cpu="4G",
               time="3-00:00:00", account="", env_setup="source ~/venvs/fit4dstem/bin/activate",
-              job_name="f4d")
+              job_name="f4d", gres_type="", max_nodes=None)
     sl.update(slurm or {})
+    if sl["max_nodes"] and sl["nodes"] > sl["max_nodes"]:
+        raise ValueError(f"{sl['nodes']} nodes requested, the partition allows {sl['max_nodes']} per job")
     nt = sl["nodes"] * sl["gpus_per_node"] * sl["tasks_per_gpu"]
     hpc.save_model(os.path.join(job_dir, "model_e0.npz"), sm)
     with open(os.path.join(job_dir, "calibration.pkl"), "wb") as f:
@@ -827,6 +829,7 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
     cfg["_dir"] = job_dir
     fmt = dict(job_name=sl["job_name"], partition=sl["partition"], nodes=sl["nodes"],
                tasks_per_node=sl["gpus_per_node"] * sl["tasks_per_gpu"], gpus_per_node=sl["gpus_per_node"],
+               gres_type=(sl["gres_type"] + ":") if sl["gres_type"] else "",
                cpus_per_task=sl["cpus_per_task"], mem_per_cpu=sl["mem_per_cpu"], time=sl["time"],
                account_line=f"#SBATCH --account={sl['account']}\n" if sl["account"] else "",
                email=email or "", tasks_per_gpu=sl["tasks_per_gpu"], ntasks=nt, env_setup=sl["env_setup"])
