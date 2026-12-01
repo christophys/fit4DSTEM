@@ -272,6 +272,31 @@ does).
   * `python -m fit4dstem.hpc benchmark config.json` measures the seconds per probe position on the cluster.
     `run-local` runs the whole job without SLURM.
 
+### Coarse-to-fine refinement of a whole field of view (`fit4dstem.hpcjob`)
+
+`hpcjob.export_job` writes a job folder for a SLURM GPU cluster. Each epoch is one SLURM job; `submit.sh` chains
+them.
+
+1. **Epoch 1, one averaged pattern per line.** A line is a row of unit-cell columns parallel to the layers. Its
+   pattern is the descan-aligned average of all its probe positions.
+   * Which lines are SrTiO3 comes from the Z contrast: SrTiO3 keeps more counts on the detector, because Ba
+     scatters more beyond it. The line profile of the total counts, without the thickness trend, is fitted by a
+     square-wave layer model (period, share, phase); then the Ba/Sr intermixing profile is applied.
+   * Every line is also refined as BaTiO3 and as SrTiO3 (thickness, tilt, strain, N-layer Ti displacement).
+     These χ² values are only a check: they are not decisive, because thickness, tilt and strain compensate.
+2. **Epochs 2, 3, …** Every line is split into 2, 4, 8, … segments. Each segment starts from its parent's values
+   and is refined with tied parameters (gradients summed over its columns) against its own average pattern.
+3. **Finest epochs.** One interpolated pattern per column, with the 3×3 refinement of `ptycho`.
+
+Every epoch writes `epochs/eNN_<label>/`: maps of thickness, tilt, Ti displacement per layer, strain, SrTiO3 fraction
+and χ² (`.npy` and `.jpg`), `convergence.jpg`, `summary.json` and the model. An e-mail is sent if the nodes have
+`mail`.
+
+**Restarting.** Every finished segment is appended at once to a record file of its phase. A restarted phase (any
+number of tasks) replays the records and skips what was done; merges replay the records onto the model.
+`submit.sh` submits only the epochs without a report. So after a crash, a time limit or the last epoch, run
+`./submit.sh` again (with more `finest_epochs` in config.json to continue further).
+
 ### Layer transfer matrices (`fit4dstem.transfer`)
 
 At a fixed layer thickness, a layer with displacement (u, w) acts linearly on the diffracted beams of each incident
