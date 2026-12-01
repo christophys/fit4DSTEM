@@ -17,8 +17,9 @@ Schedule (one epoch = one sweep = one SLURM job, chained by dependencies):
   (ptycho.PtychoRefiner.refine).
 
 Every epoch writes epochs/eNN_<label>/: maps of thickness, tilt, Ti displacement per layer, strain, SrTiO3
-fraction and chi2 (.npy and .jpg), the convergence plot, summary.json and the model; optionally an e-mail is sent
-(the cluster's `mail` command).
+fraction and chi2 (.npy and .jpg), the convergence plot, summary.json and the model.  E-mails come from SLURM
+(--mail-type=END,FAIL of every epoch job, whose name carries the epoch and its label); calling `mail` inside a job is
+blocked on many clusters, so the job itself only sends mail with notify.method = "mail".
 
 Command line:  python -m fit4dstem.hpcjob {plan, phase, merge, evaluate, report, benchmark, run-local} config.json
 """
@@ -688,8 +689,9 @@ def report(cfg, epoch, log=print):
 
 def notify(cfg, epoch, summary, attachment=None, log=print):
     """E-mail with the epoch summary via the cluster's mail command (mail / mailx / sendmail); best effort."""
-    addr = (cfg.get("notify") or {}).get("email")
-    if not addr:
+    nt = cfg.get("notify") or {}
+    addr = nt.get("email")
+    if not addr or nt.get("method", "slurm") != "mail":     # default: SLURM's END/FAIL mail of the epoch job
         return False
     subj = (f"fit4dstem {os.path.basename(cfg['_dir'])}: epoch {epoch} ({summary['label']}) done, "
             f"chi2 {summary['chi2_total']:.3f}")
@@ -726,7 +728,7 @@ EPOCH_SLURM = """#!/bin/bash
 #SBATCH --cpus-per-task={cpus_per_task}
 #SBATCH --mem-per-cpu={mem_per_cpu}
 #SBATCH --time={time}
-{account_line}#SBATCH --mail-type=FAIL
+{account_line}#SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user={email}
 #SBATCH --output=logs/%x_%j.out
 # One epoch of the coarse-to-fine refinement (EPOCH from the environment, set by submit.sh).
@@ -749,6 +751,7 @@ for PH in 0 1; do
 done
 srun python -m fit4dstem.hpcjob evaluate config.json --epoch $E
 srun -n 1 -N 1 --overlap python -m fit4dstem.hpcjob report config.json --epoch $E
+python -m fit4dstem.hpcjob status config.json
 """
 
 SUBMIT_SH = """#!/bin/bash
@@ -764,8 +767,9 @@ FIRST=${{1:-$NEXT}}; LAST=${{2:-$N}}
 if [ "$FIRST" -gt "$LAST" ]; then echo "all $N epochs are done (python -m fit4dstem.hpcjob status config.json)"; exit 0; fi
 DEP=""
 for E in $(seq $FIRST $LAST); do
-  JID=$(sbatch --parsable $DEP --kill-on-invalid-dep=yes --export=ALL,EPOCH=$E --job-name={job_name}_e$E run_epoch.slurm)
-  echo "epoch $E: job $JID"
+  NAME={job_name}_e$(printf %02d $E)_$(python -m fit4dstem.hpcjob label config.json --epoch $E)
+  JID=$(sbatch --parsable $DEP --kill-on-invalid-dep=yes --export=ALL,EPOCH=$E --job-name=$NAME run_epoch.slurm)
+  echo "epoch $E: job $JID ($NAME)"
   DEP="--dependency=afterok:$JID"
 done
 """
@@ -789,7 +793,8 @@ Start / resume:      ./submit.sh                (skips finished epochs, continue
 Progress:            python -m fit4dstem.hpcjob status config.json ;  squeue -u $USER ;  logs/
 Results per epoch:   epochs/eNN_<label>/  (maps *.npy + *.jpg, convergence.jpg, summary.json, model.npz)
 Fetch them:          rsync -av hpc:<this folder>/epochs/ ./epochs/
-After every epoch an e-mail goes to {email} (if the nodes have a `mail` command; failures: SLURM mail).
+E-mails: SLURM sends one to {email} when an epoch job ends or fails (--mail-type=END,FAIL); the job name in the
+subject says which epoch, e.g. {job_name}_e05_L4_16seg.  The end of the job log shows the chi2 of all epochs so far.
 """
 
 
@@ -815,7 +820,7 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
     cfg = dict(version=2, dataset=dataset, calibration="calibration.pkl", libraries=libfiles, model="model_e0.npz",
                region=[int(v) for v in region], simulator=simulator,
                options=asdict(options) if not isinstance(options, dict) else options, schedule=schedule,
-               tile_cells=8, slurm=sl, notify=dict(email=email) if email else {},
+               tile_cells=8, slurm=sl, notify=dict(email=email, method="slurm") if email else {},
                seconds_per_visit=seconds_per_visit)
     with open(os.path.join(job_dir, "config.json"), "w") as f:
         json.dump(cfg, f, indent=1)
@@ -842,7 +847,7 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
         f.write(JOB_README.format(dataset_name=dataset_name or dataset, region=list(region),
                                   n_cols=sum(len(v) for v in lines.values()), n_lines=len(lines),
                                   layers=sm.n_layers, n_sc=simulator["n_sc"], n_epochs=len(P), plan="\n".join(rows),
-                                  dataset=dataset, branch=branch, email=email or "-"))
+                                  dataset=dataset, branch=branch, email=email or "-", job_name=sl["job_name"]))
     tar = job_dir.rstrip("/") + ".tar.gz"
     with tarfile.open(tar, "w:gz") as t:
         t.add(job_dir, arcname=os.path.basename(job_dir.rstrip("/")))
@@ -877,7 +882,7 @@ def run_local(cfg, tasks=1, epochs=None, log=print):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m fit4dstem.hpcjob")
-    ap.add_argument("command", choices=["plan", "next", "phase", "merge", "evaluate", "report", "benchmark",
+    ap.add_argument("command", choices=["plan", "next", "label", "phase", "merge", "evaluate", "report", "benchmark",
                                         "run-local", "status"])
     ap.add_argument("config")
     ap.add_argument("--epoch", type=int, default=1)
@@ -908,6 +913,9 @@ def main(argv=None):
         done = set(completed_epochs(cfg))
         nxt = next((e for e in range(1, n + 1) if e not in done), n + 1)
         print(nxt, n)
+    elif a.command == "label":         # label of an epoch, for the SLURM job name
+        sm = hpc.load_model(hpc._p(cfg, cfg["model"]))
+        print(epoch_info(cfg, sm, a.epoch)["label"])
     elif a.command == "status":
         hp = hpc._p(cfg, "history.json")
         for h in (json.load(open(hp)) if os.path.exists(hp) else []):
