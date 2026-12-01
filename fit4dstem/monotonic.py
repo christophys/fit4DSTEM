@@ -41,13 +41,13 @@ def _rotation(kx_mrad, ky_mrad):
 
 
 def bloch_rocking(material, zone, energy_eV, dirs_mrad, hk, thickness_nm, u_pm=0.0, w_pm=0.0, B=None,
-                  g_max=2.5, sg_max=0.15, progress=None, stop=None):
+                  g_max=2.5, sg_max=0.15, progress=None, stop=None, parametrization="lobato"):
     """I[n_dir, n_t, n_hk] (fraction of the incident beam) by abTEM Bloch waves."""
     from abtem.bloch import BlochWaves, StructureFactor
     atoms = cr.zone_cell(material, zone, u_pm, w_pm)
     Bd = B or {material.A: 0.35, "Ti": 0.4, "O": 0.6}
     sig = {s: float(np.sqrt(Bd.get(s, 0.5) / (8 * np.pi ** 2))) for s in set(atoms.get_chemical_symbols())}
-    sf = StructureFactor(atoms, g_max=2 * g_max + 0.2, thermal_sigma=sig)
+    sf = StructureFactor(atoms, g_max=2 * g_max + 0.2, thermal_sigma=sig, parametrization=parametrization)
     ths = np.asarray(thickness_nm, float) * 10.0
     hk = np.asarray(hk, int)
     out = np.full((len(dirs_mrad), len(ths), len(hk)), np.nan, np.float32)
