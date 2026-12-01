@@ -456,6 +456,7 @@ class PtychoRefiner:
         M = s * Is + (b * Bs if Bs is not None else 0.0)
         r = _anscombe(ys) - _anscombe(M)
         loss = float(r @ r)
+        self.last = dict(M=M, sel=sel, I=I, scale=s, background=b)        # model pattern of the last evaluation
         if not grad:
             return loss, r, None, None
         dM = -2.0 * r / np.sqrt(np.maximum(M, 0) + 0.375)       # dL/dM
