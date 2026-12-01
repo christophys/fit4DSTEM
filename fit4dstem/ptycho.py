@@ -58,7 +58,18 @@ class PtychoSupercell:
     """Differentiable probe multislice through an atomistic supercell."""
 
     def __init__(self, materials, zone="[100]", energy_eV=60e3, n_sc=9, px_per_cell=(48, 50), slices_per_cell=6,
-                 B=None, absorption=0.0, alpha_mrad=5.4):
+                 B=None, absorption=0.0, alpha_mrad=5.4, backend="cpu"):
+        """backend: "cpu" (numpy / scipy.fft) or "gpu" (cupy; waves, potentials and gradients on the device of
+        the current CUDA context; parameters, optimizer and loss bookkeeping stay on the host)."""
+        self.backend = backend
+        if backend == "gpu":
+            import cupy
+            import cupyx
+            self.xp = cupy
+            self._scatter_add = cupyx.scatter_add
+        else:
+            self.xp = np
+            self._scatter_add = np.add.at
         self.materials = tuple(materials)
         self.zone = zone
         self.E = float(energy_eV)
@@ -80,6 +91,25 @@ class PtychoSupercell:
         self.n_forward = 0
         self.n_backward = 0
         self.seconds = 0.0
+
+    # ---------------------------------------------------------------- backend helpers
+    def fft2(self, a, axes=(-2, -1)):
+        if self.backend == "gpu":
+            return self.xp.fft.fft2(a, axes=axes)
+        import scipy.fft as sf
+        return sf.fft2(a, axes=axes, workers=-1)
+
+    def ifft2(self, a, axes=(-2, -1)):
+        if self.backend == "gpu":
+            return self.xp.fft.ifft2(a, axes=axes)
+        import scipy.fft as sf
+        return sf.ifft2(a, axes=axes, workers=-1)
+
+    def host(self, a):
+        return a.get() if hasattr(a, "get") else np.asarray(a)
+
+    def dev(self, a):
+        return self.xp.asarray(a)
 
     # ---------------------------------------------------------------- unit cell content
     def _atoms(self):
@@ -136,14 +166,16 @@ class PtychoSupercell:
                     fz += 0.5 * (erf(np.pi * (edges[1:] - zz) / sb) - erf(np.pi * (edges[:-1] - zz) / sb))
                 Fg += (fz[:, None, None] * (a[k] * np.exp(-beta[k] * q2))[None]).astype(np.complex64)
             F[(s, z)] = Fg * np.complex64(ms.KAPPA_V * NX * NY / (Lx * Ly))
-        G = dict(NX=NX, NY=NY, Lx=Lx, Ly=Ly, qx=qx, qy=qy, QX=QX, QY=QY, band=band, F=F)
+        d = self.dev
+        G = dict(NX=NX, NY=NY, Lx=Lx, Ly=Ly, qx=qx, qy=qy, qx_d=d(qx), qy_d=d(qy), QX=d(QX), QY=d(QY),
+                 band=d(band), F={g: d(v) for g, v in F.items()})
         if len(self._grid_cache) > 6:
             self._grid_cache.pop(next(iter(self._grid_cache)))
         self._grid_cache[key] = G
         return G
 
     # ---------------------------------------------------------------- atoms of a supercell
-    def atoms(self, sto, strain, uw, strain_c):
+    def atoms(self, sto, strain, uw, strain_c, a_species=None):
         """Atom list of one layer: sto (n, n) bool, strain (n, n, 3) [exx, eyy, exy], uw (n, n, 2) pm.
         Returns dict group -> (positions (m, 2), column index (m,), tag (m,), reference offsets (m, 2),
         material (m,)).  Block index [j, i] = [projection y, projection x]."""
@@ -158,6 +190,8 @@ class PtychoSupercell:
                 C = np.array([(i + 0.5) * sx, (j + 0.5) * sy])
                 d = uw[j, i]
                 for (s, z, t, rx, ry) in self.cell_atoms[m]:
+                    if t == 0 and a_species is not None:      # A site: Ba or Sr (intermixing)
+                        s = a_species[j, i]
                     r = np.array([rx, ry])
                     R = C + E @ r + self.D[m][t] @ d
                     out[(s, z)].append((R[0], R[1], j * n + i, t, rx, ry, m))
@@ -169,101 +203,110 @@ class PtychoSupercell:
         return res
 
     def _phases(self, G, pos):
-        ex = np.exp(-2j * np.pi * np.outer(pos[:, 0], G["qx"])).astype(np.complex64)     # (m, NX)
-        ey = np.exp(-2j * np.pi * np.outer(pos[:, 1], G["qy"])).astype(np.complex64)     # (m, NY)
+        xp = self.xp
+        p = xp.asarray(pos)
+        ex = xp.exp(-2j * np.pi * xp.outer(p[:, 0], G["qx_d"])).astype(xp.complex64)      # (m, NX)
+        ey = xp.exp(-2j * np.pi * xp.outer(p[:, 1], G["qy_d"])).astype(xp.complex64)      # (m, NY)
         return ex, ey
 
     def layer(self, G, at):
         """Unbanded e = exp(i sigma v (1 + i kappa)) and transmission t = band(e) of one layer, (ns, NX, NY)."""
-        X = np.zeros((self.ns, G["NX"], G["NY"]), np.complex64)
+        xp = self.xp
+        X = xp.zeros((self.ns, G["NX"], G["NY"]), xp.complex64)
         for g, (pos, *_r) in at.items():
             ex, ey = self._phases(G, pos)
             S = ex.T @ ey                                      # (NX, NY) structure sum
             X += G["F"][g] * S[None]
-        v = np.fft.ifft2(X, axes=(1, 2)).real
-        e = np.exp(1j * self.sigma * v * (1 + 1j * self.kappa)).astype(np.complex64)
-        t = np.fft.ifft2(np.fft.fft2(e, axes=(1, 2)) * G["band"][None], axes=(1, 2)).astype(np.complex64)
+        v = self.ifft2(X, axes=(1, 2)).real
+        e = xp.exp(1j * self.sigma * v * (1 + 1j * self.kappa)).astype(xp.complex64)
+        t = self.ifft2(self.fft2(e, axes=(1, 2)) * G["band"][None], axes=(1, 2)).astype(xp.complex64)
         return e, t
 
     # ---------------------------------------------------------------- propagation
     def _prop(self, G, k):
-        QX, QY = G["QX"] + k[0], G["QY"] + k[1]
-        return (np.exp(-1j * np.pi * self.lam * self.dz * (QX ** 2 + QY ** 2)) * G["band"]).astype(np.complex64)
+        xp = self.xp
+        QX, QY = G["QX"] + float(k[0]), G["QY"] + float(k[1])
+        return (xp.exp(-1j * np.pi * self.lam * self.dz * (QX ** 2 + QY ** 2)) * G["band"]).astype(xp.complex64)
 
     def probe(self, G, r0):
-        A = np.sqrt(G["QX"] ** 2 + G["QY"] ** 2) <= self.alpha * 1e-3 / self.lam
-        ph = np.exp(-2j * np.pi * (G["QX"] * r0[0] + G["QY"] * r0[1]))
-        return (np.fft.ifft2(A * ph) * (G["NX"] * G["NY"])).astype(np.complex64)
+        xp = self.xp
+        A = xp.sqrt(G["QX"] ** 2 + G["QY"] ** 2) <= self.alpha * 1e-3 / self.lam
+        ph = xp.exp(-2j * np.pi * (G["QX"] * float(r0[0]) + G["QY"] * float(r0[1])))
+        return (self.ifft2(A * ph) * (G["NX"] * G["NY"])).astype(xp.complex64)
 
     def forward(self, G, layers_t, sizes, k, r0, keep=True):
         """Exit spectrum Psi(q) (envelope frame = detector frame) and the checkpoints (wave at every cell start)."""
-        sf = ms._fft()
         P = self._prop(G, k)
         psi = self.probe(G, r0)
         cps = []
         t0 = time.time()
         for L, n in enumerate(sizes):
-            T = layers_t[L]
-            for _ in range(n):
+            K = len(layers_t[L])
+            for c in range(n):
+                v = c % K
+                T = layers_t[L][v]
                 if keep:
-                    cps.append((L, psi))
+                    cps.append((L, v, psi))
                 for s in range(self.ns):
-                    psi = sf.ifft2(sf.fft2(psi * T[s], workers=-1) * P, workers=-1)
-        Psi = sf.fft2(psi, workers=-1) / (G["NX"] * G["NY"])
+                    psi = self.ifft2(self.fft2(psi * T[s]) * P)
+        Psi = self.fft2(psi) / (G["NX"] * G["NY"])
         self.n_forward += 1
         self.seconds += time.time() - t0
         return Psi, cps, P
 
     def backward(self, G, layers_t, layers_e, cps, P, k, chi_Psi):
-        """Adjoint propagation.  chi_Psi = dL/dPsi*.  Returns the potential sensitivity G_L,s(r) (real,
-        (N, ns, NX, NY)) and dL/dk (2,)."""
-        sf = ms._fft()
+        """Adjoint propagation.  chi_Psi = dL/dPsi*.  Returns the potential sensitivity G_L,v,s(r) (real,
+        (N, K, ns, NX, NY): layer, A-site configuration, slice) and dL/dk (2,)."""
+        xp = self.xp
         N = len(layers_t)
         NXY = G["NX"] * G["NY"]
-        chi = sf.ifft2(chi_Psi, workers=-1)                    # dL/dpsi_exit*
-        sens = np.zeros((N, self.ns, G["NX"], G["NY"]), np.complex64)
+        chi = self.ifft2(chi_Psi)                              # dL/dpsi_exit*
+        K = max(len(x) for x in layers_t)
+        sens = xp.zeros((N, K, self.ns, G["NX"], G["NY"]), xp.complex64)
         dP = [-2j * np.pi * self.lam * self.dz * (G["QX"] + k[0]) * P,
               -2j * np.pi * self.lam * self.dz * (G["QY"] + k[1]) * P]
-        gk = np.zeros(2)
-        Pc = np.conj(P)
+        gk = xp.zeros(2)
+        Pc = xp.conj(P)
         t0 = time.time()
-        for (L, psi0) in reversed(cps):
-            T = layers_t[L]
+        for (L, v, psi0) in reversed(cps):
+            T = layers_t[L][v]
             psis, Phis = [psi0], []
             for s in range(self.ns):
-                Phi = sf.fft2(psis[-1] * T[s], workers=-1)
+                Phi = self.fft2(psis[-1] * T[s])
                 Phis.append(Phi)
                 if s < self.ns - 1:
-                    psis.append(sf.ifft2(Phi * P, workers=-1))
+                    psis.append(self.ifft2(Phi * P))
             for s in range(self.ns - 1, -1, -1):
-                X = sf.fft2(chi, workers=-1)
+                X = self.fft2(chi)
                 for c in range(2):
-                    gk[c] += 2.0 * np.real(np.sum(np.conj(X) * dP[c] * Phis[s])) / NXY
-                chi_phi = sf.ifft2(Pc * X, workers=-1)
-                sens[L, s] += chi_phi * np.conj(psis[s])
-                chi = np.conj(T[s]) * chi_phi
-        Gs = np.zeros((N, self.ns, G["NX"], G["NY"]), np.float32)
+                    gk[c] += 2.0 * xp.real(xp.sum(xp.conj(X) * dP[c] * Phis[s])) / NXY
+                chi_phi = self.ifft2(Pc * X)
+                sens[L, v, s] += chi_phi * xp.conj(psis[s])
+                chi = xp.conj(T[s]) * chi_phi
+        Gs = xp.zeros((N, K, self.ns, G["NX"], G["NY"]), xp.float32)
         fac = 1j * self.sigma * (1 + 1j * self.kappa)
         for L in range(N):
-            Bchi = np.fft.ifft2(np.fft.fft2(sens[L], axes=(1, 2)) * G["band"][None], axes=(1, 2))
-            Gs[L] = 2.0 * np.real(np.conj(Bchi) * layers_e[L] * fac)
+            for v in range(len(layers_t[L])):
+                Bchi = self.ifft2(self.fft2(sens[L, v], axes=(1, 2)) * G["band"][None], axes=(1, 2))
+                Gs[L, v] = 2.0 * xp.real(xp.conj(Bchi) * layers_e[L][v] * fac)
         self.n_backward += 1
         self.seconds += time.time() - t0
-        return Gs, gk
+        return Gs, self.host(gk)
 
     def atom_gradients(self, G, Gs_layer, at):
         """dL/dR (A^-1 units of the loss) of every atom of one layer from its potential sensitivity."""
-        Gh = np.fft.fft2(Gs_layer, axes=(1, 2))                 # (ns, NX, NY)
+        xp = self.xp
+        Gh = self.fft2(Gs_layer, axes=(1, 2))                   # (ns, NX, NY)
         out = {}
         for g, (pos, *_r) in at.items():
-            H = np.sum(np.conj(Gh) * G["F"][g], 0)              # (NX, NY)
+            H = xp.sum(xp.conj(Gh) * G["F"][g], 0)              # (NX, NY)
             ex, ey = self._phases(G, pos)
             grads = []
             for Qc in (G["QX"], G["QY"]):
                 Mx = H * (-2j * np.pi * Qc)
                 Tm = Mx @ ey.T                                  # (NX, m)
-                val = np.einsum("ax,xa->a", ex, Tm)
-                grads.append(np.real(val) / (G["NX"] * G["NY"]))
+                val = xp.sum(ex * Tm.T, 1)
+                grads.append(self.host(xp.real(val)) / (G["NX"] * G["NY"]))
             out[g] = np.stack(grads, 1)
         return out
 
@@ -282,16 +325,17 @@ class PtychoSupercell:
         x1, y1 = (x0 + 1) % G["NX"], (y0 + 1) % G["NY"]
         w = [(1 - ax) * (1 - ay), ax * (1 - ay), (1 - ax) * ay, ax * ay]
         idx = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
-        Iq = np.abs(Psi) ** 2
-        I = sum(wi * Iq[ix, iy] for wi, (ix, iy) in zip(w, idx)) * red.geo.ap
+        xp = self.xp
+        Iq = xp.abs(Psi) ** 2
+        I = sum(wi * self.host(Iq[xp.asarray(ix), xp.asarray(iy)]) for wi, (ix, iy) in zip(w, idx)) * red.geo.ap
         return I, (w, idx)
 
-    @staticmethod
-    def render_adjoint(dI, samp, red, shape, Psi):
+    def render_adjoint(self, dI, samp, red, shape, Psi):
+        xp = self.xp
         w, idx = samp
-        W = np.zeros(shape)
+        W = xp.zeros(shape, xp.float32)
         for wi, (ix, iy) in zip(w, idx):
-            np.add.at(W, (ix, iy), wi * red.geo.ap * dI)
+            self._scatter_add(W, (xp.asarray(ix), xp.asarray(iy)), xp.asarray((wi * red.geo.ap * dI).astype(np.float32)))
         return W * Psi                                           # dL/dPsi* = W Psi
 
     # ---------------------------------------------------------------- loss
@@ -327,6 +371,37 @@ class PtychoOptions:
     sigma_strain: float = 0.02          # prior width of the strain around its start value
     uw_bound: float = 60.0
     tilt_bound: float = 1.0
+    configurations: int = 5             # A-site configurations of mixed columns (alternating cell by cell)
+
+
+def a_site_species(x_block, sto_block, jj, ii, layer, config, K):
+    """A-site species (n, n) of one configuration: Sr with probability x (deterministic draw per column, layer
+    and configuration, so that every evaluation sees the same atoms); pure columns keep their species."""
+    n = x_block.shape[0]
+    out = np.empty((n, n), object)
+    for a in range(n):
+        for b in range(n):
+            x = float(x_block[a, b])
+            if x <= 0.02 or x >= 0.98:
+                out[a, b] = "Sr" if x >= 0.98 else "Ba"
+                continue
+            seed = (int(jj[a]) * 1000003 + int(ii[b]) * 1009 + layer * 101 + config * 7) & 0xFFFFFFFF
+            out[a, b] = "Sr" if np.random.default_rng(seed).random() < x else "Ba"
+    return out
+
+
+def intermixing_profile(sm, width_cells=1.0):
+    """Sr fraction of the A site per column: the SrTiO3 indicator (cell-wise steps) broadened along the growth
+    direction (axis 0 of the model) by a Gaussian whose 10-90 % width is width_cells (sigma = width / 2.563),
+    integrated over each cell (a column half a cell from a sharp interface gets 90 % / 10 %)."""
+    from scipy.special import erf as _erf
+    sig = max(float(width_cells), 1e-6) / 2.563
+    n = sm.sto.shape[0]
+    j = np.arange(n)
+    d = j[None, :] - j[:, None]                             # k - j
+    w = 0.5 * (_erf((d + 0.5) / (sig * np.sqrt(2))) - _erf((d - 0.5) / (sig * np.sqrt(2))))
+    w /= w.sum(1, keepdims=True)
+    return np.clip(np.einsum("jk,k...->j...", w, sm.sto.astype(float)), 0.0, 1.0)
 
 
 class PtychoRefiner:
@@ -353,13 +428,23 @@ class PtychoRefiner:
         sc = strain_block[h, h]
         G = sim.grid(sc)
         N = sm.n_layers
+        x_sr = getattr(sm, "x_sr", None)
+        xb = None if x_sr is None else x_sr[np.ix_(jj, ii)]
+        mixed = xb is not None and np.any((xb > 0.02) & (xb < 0.98))
+        K = int(getattr(self.opt, "configurations", 5)) if mixed else 1
         ats, ts, es = [], [], []
         for L in range(N):
-            at = sim.atoms(sto, strain_block, uw_block[:, :, L], sc)
-            e, t = sim.layer(G, at)
-            ats.append(at)
-            ts.append(t)
-            es.append(e)
+            aL, tL, eL = [], [], []
+            for v in range(K):
+                spec = None if xb is None else a_site_species(xb, sto, jj, ii, L, v, K)
+                at = sim.atoms(sto, strain_block, uw_block[:, :, L], sc, spec)
+                e, t = sim.layer(G, at)
+                aL.append(at)
+                tL.append(t)
+                eL.append(e)
+            ats.append(aL)
+            ts.append(tL)
+            es.append(eL)
         k = -np.asarray(tilt, float) * 1e-3 / sim.lam
         r0 = ((h + 0.5) * G["Lx"] / n, (h + 0.5) * G["Ly"] / n)
         sizes = layer_sizes(n_cells, N)
@@ -381,11 +466,12 @@ class PtychoRefiner:
         g_tilt = -gk * 1e-3 / sim.lam
         g_uw = np.zeros((n, n, N, 2))
         for L in range(N):
-            ga = sim.atom_gradients(G, Gs[L], ats[L])
-            for g, (pos, col, tag, _rr, mat) in ats[L].items():
-                for a in range(len(col)):
-                    jc, ic = divmod(col[a], n)
-                    g_uw[jc, ic, L] += sim.D[mat[a]][tag[a]].T @ ga[g][a]
+            for v in range(len(ats[L])):
+                ga = sim.atom_gradients(G, Gs[L, v], ats[L][v])
+                for g, (pos, col, tag, _rr, mat) in ats[L][v].items():
+                    for a in range(len(col)):
+                        jc, ic = divmod(col[a], n)
+                        g_uw[jc, ic, L] += sim.D[mat[a]][tag[a]].T @ ga[g][a]
         return loss, r, g_tilt, g_uw
 
     def refine(self, j, i):
@@ -528,3 +614,57 @@ def refine_region(refiner: PtychoRefiner, cells, log=None, progress=None, stop=N
         if stop and stop():
             raise InterruptedError("stopped")
     return out
+
+
+def evaluate_all(refiner: PtychoRefiner, cells):
+    """chi2 of every column with the current model (no refinement): per-column reduced chi2, total chi2 / pixel."""
+    sm, sim = refiner.sm, refiner.sim
+    out, tot, npx = {}, 0.0, 0
+    for (j, i) in cells:
+        Y, X = sm.scan_position(j, i)
+        red = refiner.exp.reduced(Y, X)
+        sel = np.ones(len(red.y), bool)
+        if refiner.opt.exclude_central:
+            i0 = int(np.nonzero((refiner.model.hk == 0).all(1))[0][0])
+            sel = red.geo.gi != i0
+        jj, ii = sm.block(j, i, sim.n_sc)
+        n_cells = max(sm.n_layers, int(round(sm.t_nm[j, i] * 10 / sim.Lz)))
+        loss = refiner.evaluate(j, i, red, sel, sm.tilt[j, i], sm.uw[np.ix_(jj, ii)], sm.strain[np.ix_(jj, ii)],
+                                n_cells, grad=False)[0]
+        out[(j, i)] = loss / sel.sum()
+        tot += loss
+        npx += int(sel.sum())
+    return out, tot / max(npx, 1)
+
+
+def refine_epochs(refiner: PtychoRefiner, cells, epochs=3, alternate=True, log=None, on_epoch=None, stop=None):
+    """Several sweeps (epochs) over the columns, alternating the direction; after every epoch all columns are
+    evaluated with the current model.  Returns the history: per epoch total / median chi2 and the parameter
+    changes (rms over the columns of the region)."""
+    sm = refiner.sm
+    idx = tuple(np.array(cells).T)
+
+    def snap():
+        return dict(uw=sm.uw[idx].copy(), tilt=sm.tilt[idx].copy(), t=sm.t_nm[idx].copy(),
+                    strain=sm.strain[idx].copy())
+    per, tot = evaluate_all(refiner, cells)
+    hist = [dict(epoch=0, chi2_total=tot, chi2_median=float(np.median(list(per.values()))), per_column=per)]
+    if log:
+        log(f"epoch 0: chi2 {tot:.3f} (median {hist[-1]['chi2_median']:.3f})")
+    if on_epoch:
+        on_epoch(hist)
+    for e in range(1, epochs + 1):
+        before = snap()
+        order = list(cells) if (not alternate or e % 2 == 1) else list(reversed(cells))
+        results = refine_region(refiner, order, log=log, stop=stop)
+        after = snap()
+        per, tot = evaluate_all(refiner, cells)
+        d = {k: float(np.sqrt(np.mean((after[k] - before[k]) ** 2))) for k in after}
+        hist.append(dict(epoch=e, chi2_total=tot, chi2_median=float(np.median(list(per.values()))), per_column=per,
+                         visit_chi2=[r["chi2"] for r in results], change=d))
+        if log:
+            log(f"epoch {e}: chi2 {tot:.3f} (median {hist[-1]['chi2_median']:.3f}); rms change u/w {d['uw']:.2f} pm, "
+                f"tilt {d['tilt']:.3f} mrad, thickness {d['t']:.2f} nm, strain {d['strain'] * 100:.3f} %")
+        if on_epoch:
+            on_epoch(hist)
+    return hist

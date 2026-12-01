@@ -251,6 +251,27 @@ does).
 * **Strain only acts through dynamical scattering.** Disc positions on the detector are already matched by the
   calibration (measured local disc lattice), so strain changes only the excitation errors and the structure.
 
+### Several epochs, intermixing, GPU clusters
+
+* **Epochs.** `ptycho.refine_epochs` makes several sweeps over the columns, alternating the direction. After every
+  sweep all columns are evaluated with the current model, giving χ² per epoch and the rms parameter changes.
+* **Intermixing.** The A site keeps its position, but Ba and Sr are swapped.
+  * `intermixing_profile` sets the Sr fraction per column: the SrTiO3 layers broadened along the growth
+    direction, 10–90% over one unit cell, so a column half a cell from an interface has 90% / 10%.
+  * In mixed columns every unit cell along the beam is Ba or Sr by a random (reproducible) draw. To keep this
+    affordable, K configurations per layer (default 5) alternate cell by cell.
+  * The adjoint gradients include this.
+* **GPU clusters (`fit4dstem.hpc`).** `PtychoSupercell(backend="gpu")` keeps waves, potentials and gradients on an
+  NVIDIA GPU (cupy); parameters and optimizer stay on the host.
+  * `export_job` writes a job folder (and .tar.gz) with config.json, the initial 3D model, the calibration,
+    geometry-only libraries (a few kB instead of 0.5 GB) and run.slurm. The GUI has a button for it in the layers
+    panel.
+  * The region's columns are cut into tiles coloured like a checkerboard. Each epoch is two `srun` phases (one
+    colour each), each followed by a merge, then an evaluation (history.json).
+  * Tasks are spread over GPUs and nodes, optionally several per A100 through CUDA MPS.
+  * `python -m fit4dstem.hpc benchmark config.json` measures the seconds per probe position on the cluster.
+    `run-local` runs the whole job without SLURM.
+
 ### Layer transfer matrices (`fit4dstem.transfer`)
 
 At a fixed layer thickness, a layer with displacement (u, w) acts linearly on the diffracted beams of each incident

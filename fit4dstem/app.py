@@ -1166,6 +1166,17 @@ class App:
                                         layout=W.Layout(width="200px"))
         self.w_pt_strain = W.Checkbox(value=True, description="local strain", indent=False,
                                       layout=W.Layout(width="130px"))
+        self.w_hpc_dir = W.Text(value="fit4dstem_gpu_job", description="GPU job folder", style=_S, layout=_LS())
+        self.w_hpc_data = W.Text(value="", description="data set on the cluster", placeholder="data/<name>.nxs",
+                                 style=_S, layout=_LS())
+        self.w_hpc_gpus = W.Text(value="1, 4, 4", description="nodes, GPUs/node, tasks/GPU", style=_S, layout=_LS())
+        self.w_hpc_ep = W.BoundedIntText(value=5, min=1, max=100, description="epochs", style=_S,
+                                         layout=W.Layout(width="200px"))
+        self.w_hpc_go = W.Button(description="export SLURM job (whole field of view)", icon="server",
+                                 layout=W.Layout(width="300px"),
+                                 tooltip="writes a folder + .tar.gz with config.json, initial 3D model, calibration, "
+                                         "geometry-only libraries and run.slurm for A100 GPUs (fit4dstem.hpc)")
+        self.w_hpc_go.on_click(lambda _: self._export_hpc())
         self.w_ly_info = W.HTML()
         self.w_ly_img = self._img("900px")
         # visual comparison of data and fitted model
@@ -1259,6 +1270,7 @@ class App:
             W.HBox([self.w_sc_n, self.w_sc_layers, self.w_sc_sig, self.w_sc_it]),
             W.HBox([self.w_sc_nocentral, self.w_sc_go]),
             W.HBox([self.w_pt_it, self.w_pt_strain, self.w_pt_go]),
+            W.HBox([self.w_hpc_dir, self.w_hpc_data]), W.HBox([self.w_hpc_gpus, self.w_hpc_ep, self.w_hpc_go]),
             self.w_ly_info,
             self.w_ly_img])
         acc_l = W.Accordion(children=[layers_box])
@@ -2385,6 +2397,33 @@ class App:
             c1 = np.median([r["chi2"] for r in self.sample_results])
             self.w_ly_info.value = (f"<b>parametrized ptychography</b>: {len(cells)} columns, median reduced chi2 "
                                     f"{c0:.2f} -> {c1:.2f}")
+        self.job.run(work)
+
+    def _export_hpc(self):
+        def work():
+            from . import hpc
+            if self.sample_model is None:
+                raise ValueError("build the 3D model first (step 7); it initialises the whole field of view")
+            sm = self.sample_model
+            model = self._make_model()
+            names = model.names
+            bto = "BaTiO3" if "BaTiO3" in names else names[0]
+            meta = model.libs[bto].meta
+            nodes, gpn, tpg = [int(float(v)) for v in self.w_hpc_gpus.value.replace(";", ",").split(",")[:3]]
+            sy, sx = self.ds.scan_shape
+            sim = dict(materials=[bto, "SrTiO3" if "SrTiO3" in names else bto], zone=meta["zone"],
+                       energy_eV=meta["energy_eV"], n_sc=self.w_sc_n.value, px_per_cell=[48, 50],
+                       slices_per_cell=int(meta.get("slices_per_cell") or 6), B=meta.get("debye_waller_B"),
+                       absorption=float(meta.get("absorption", 0.0)),
+                       alpha_mrad=float(self.cal.radius_px * self.cal.mrad_per_px), backend="gpu")
+            opt = ptm.PtychoOptions(iterations=self.w_pt_it.value, exclude_central=self.w_sc_nocentral.value,
+                                    sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value)
+            tar, cfg = hpc.export_job(self.w_hpc_dir.value, self.w_hpc_data.value or "data/dataset.nxs", self.cal,
+                                      dict(model.libs), sm, (0, sy, 0, sx), sim, opt, epochs=self.w_hpc_ep.value,
+                                      slurm=dict(nodes=nodes, gpus_per_node=gpn, tasks_per_gpu=tpg),
+                                      seconds_per_visit=12)
+            self.log(f"GPU job written: {tar} (submit with sbatch run.slurm on the cluster)")
+            self.w_ly_info.value = f"<b>GPU job</b>: {tar}"
         self.job.run(work)
 
     @staticmethod

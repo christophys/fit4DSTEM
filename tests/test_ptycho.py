@@ -39,7 +39,7 @@ def test_adjoint_gradients():
     strain[0, 1] = (-0.002, -0.03, 0.0)                 # SrTiO3 column contracted along the growth direction
     tilt_true = np.array([1.0, -2.0])
     G = sim.grid(strain[1, 1])
-    ts = [sim.layer(G, sim.atoms(sm.sto, strain, uw_true[:, :, L], strain[1, 1]))[1] for L in range(2)]
+    ts = [[sim.layer(G, sim.atoms(sm.sto, strain, uw_true[:, :, L], strain[1, 1]))[1]] for L in range(2)]
     Psi, _, _ = sim.forward(G, ts, pt.layer_sizes(7, 2), -tilt_true * 1e-3 / sim.lam,
                             (1.5 * sim.Lref[0], 1.5 * sim.Lref[1]))
     I, _ = sim.render(Psi, G, red, model, (0, 0, 0))
@@ -79,8 +79,8 @@ def test_strained_atoms_and_tilted_probe_is_ramp():
                              px_per_cell=(40, 40), slices_per_cell=2, absorption=0.05, alpha_mrad=5.0)
     Gq = sim.grid((0.0, 0.0, 0.0))
     k = np.array([1.0 / Gq["Lx"], -1.0 / Gq["Ly"]])            # on the reciprocal grid: ramp is periodic
-    ts = [sim.layer(Gq, sim.atoms(np.zeros((3, 3), bool), np.zeros((3, 3, 3)), np.zeros((3, 3, 2)),
-                                  (0, 0, 0)))[1]]
+    ts = [[sim.layer(Gq, sim.atoms(np.zeros((3, 3), bool), np.zeros((3, 3, 3)), np.zeros((3, 3, 2)),
+                                   (0, 0, 0)))[1]]]
     r0 = (1.5 * sim.Lref[0], 1.5 * sim.Lref[1])
     Psi_env, _, _ = sim.forward(Gq, ts, [4], k, r0)
     X, Yr = np.meshgrid(np.arange(Gq["NX"]) * Gq["Lx"] / Gq["NX"], np.arange(Gq["NY"]) * Gq["Ly"] / Gq["NY"],
@@ -93,3 +93,69 @@ def test_strained_atoms_and_tilted_probe_is_ramp():
     Psi_r = np.fft.fft2(np.fft.ifft2(Psi_r) * np.conj(ramp))
     # equal up to the band limit (applied to q of the envelope vs. to q + k of the ramped wave)
     assert np.allclose(np.abs(Psi_env), np.abs(Psi_r), atol=1e-2 * np.abs(Psi_env).max())
+
+
+def test_adjoint_gradients_with_intermixing():
+    """Mixed columns (Sr fraction between 0 and 1): several A-site configurations alternate cell by cell; the
+    gradients stay exact."""
+    sim, R, red, model, sm = _setup()
+    sm.x_sr = np.array([[0.0, 0.9, 0.0], [0.1, 0.5, 0.0], [1.0, 0.3, 0.0]])
+    R.opt = pt.PtychoOptions(configurations=3)
+    rng = np.random.default_rng(2)
+    uw = rng.normal(0, 10, (3, 3, 2, 2))
+    strain = np.zeros((3, 3, 3))
+    sel = np.ones(len(red.y), bool)
+    red.y = rng.poisson(200, len(red.y)).astype(float)
+    tilt = np.array([0.5, -1.0])
+    f0, _, gt, gu = R.evaluate(1, 1, red, sel, tilt, uw, strain, 7, grad=True)
+    for (a, b, c, d) in [(1, 1, 0, 0), (0, 1, 1, 1)]:
+        h = 0.5
+        up, dn = uw.copy(), uw.copy()
+        up[a, b, c, d] += h
+        dn[a, b, c, d] -= h
+        fd = (R.evaluate(1, 1, red, sel, tilt, up, strain, 7, grad=False)[0]
+              - R.evaluate(1, 1, red, sel, tilt, dn, strain, 7, grad=False)[0]) / (2 * h)
+        assert abs(gu[a, b, c, d] - fd) < 0.02 * max(abs(fd), 0.05 * np.abs(gu).max()), (gu[a, b, c, d], fd)
+    spec = pt.a_site_species(sm.x_sr, sm.sto, np.arange(3), np.arange(3), 0, 1, 3)
+    assert spec[2, 0] == "Sr" and spec[0, 0] == "Ba"
+
+
+def test_intermixing_profile_width():
+    sm = types.SimpleNamespace(sto=np.zeros((20, 3), bool))
+    sm.sto[8:13] = True
+    x = pt.intermixing_profile(sm, 1.0)[:, 0]
+    assert x[10] > 0.99 and x[3] < 0.01
+    assert 0.85 < x[8] < 0.95 and 0.05 < x[7] < 0.15          # 90 % / 10 % half a cell from the interface
+
+
+def test_gpu_backend_code_path(monkeypatch):
+    """The cupy code path with a numpy stand-in for cupy (checks the backend logic, not CUDA): same loss and
+    gradients as the CPU backend."""
+    import sys
+
+    class _Arr(np.ndarray):
+        def get(self):
+            return np.asarray(self)
+    fake = types.ModuleType("cupy")
+    for name in dir(np):
+        if not name.startswith("__"):
+            setattr(fake, name, getattr(np, name))
+    fake.asarray = lambda a, dtype=None: np.asarray(a, dtype=dtype).view(_Arr)
+    fake.fft = np.fft
+    fakex = types.ModuleType("cupyx")
+    fakex.scatter_add = np.add.at
+    monkeypatch.setitem(sys.modules, "cupy", fake)
+    monkeypatch.setitem(sys.modules, "cupyx", fakex)
+    out = []
+    for backend in ("cpu", "gpu"):
+        sim, R, red, model, sm = _setup()
+        sim = pt.PtychoSupercell(sim.materials, "[100]", 60e3, n_sc=3, px_per_cell=(12, 12), slices_per_cell=2,
+                                 absorption=0.05, alpha_mrad=5.0, backend=backend)
+        R.sim = sim
+        rng = np.random.default_rng(3)
+        uw = rng.normal(0, 10, (3, 3, 2, 2))
+        red.y = rng.poisson(100, len(red.y)).astype(float)
+        out.append(R.evaluate(1, 1, red, np.ones(len(red.y), bool), np.array([0.3, -0.4]), uw, np.zeros((3, 3, 3)),
+                              5, grad=True))
+    assert np.isclose(out[0][0], out[1][0], rtol=1e-5)
+    assert np.allclose(out[0][2], out[1][2], rtol=1e-3) and np.allclose(out[0][3], out[1][3], rtol=1e-3, atol=1e-6)
