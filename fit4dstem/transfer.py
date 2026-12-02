@@ -177,6 +177,7 @@ def benchmark(engine, dirs, hk, n_layer, layers, g_max_inv_A=1.2):
 
 def fit_layers_transfer(red, model: fm.DetectorModel, p, transfer: LayerTransfer, k_axis, mask, n_layers,
                         gradient_weight=0.0, fit_tilt=False, tilt_range_mrad=0.5, regularization=0.02, max_nfev=30,
+                        sigma_depth_pm=None,
                         fit_background=True, log=None):
     """Ti displacement of n_layers equally thick layers of a pattern with the layer transfer matrices of
     ``transfer`` (directions = the grid points k_axis x k_axis inside ``mask``, centred on -tilt; thickness =
@@ -208,7 +209,10 @@ def fit_layers_transfer(red, model: fm.DetectorModel, p, transfer: LayerTransfer
         if lam:
             r = np.concatenate([np.sqrt(1 - lam) * r, np.sqrt(lam) * fm.gradient_residuals(red.y, M, *pairs)])
         if n > 1:
+            nr = len(r)
             r = np.concatenate([r, np.sqrt(regularization) * (par - par.mean(0)).ravel()])
+            if sigma_depth_pm:                     # smoothness: neighbouring layers pulled towards equal values
+                r = np.concatenate([r, np.diff(par, axis=0).ravel() / sigma_depth_pm * np.sqrt(nr / 100.0)])
         return r
 
     def parts(M):

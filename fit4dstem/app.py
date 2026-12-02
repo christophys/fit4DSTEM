@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -172,8 +173,9 @@ class App:
 
     # ================================================================== layout
     def _build(self):
-        self.tabs = W.Tab(children=[self._tab_load(), self._tab_calibrate(), self._tab_fit(), self._tab_export()])
-        for i, t in enumerate(("1 Load", "2 Calibrate", "3 Fit maps", "4 Export")):
+        self.tabs = W.Tab(children=[self._tab_load(), self._tab_calibrate(), self._tab_fit(), self._tab_export(),
+                                    self._tab_gpu()])
+        for i, t in enumerate(("1 Load", "2 Calibrate", "3 Fit maps", "4 Export", "5 GPU cluster")):
             self.tabs.set_title(i, t)
         head = W.HTML(f"<h3 style='margin:4px 0'>fit4dstem {__version__} – 4D-STEM CBED maps of ferroelectric "
                       f"superlattices</h3><small>thickness · tilt · Ti displacement · strain · field · NXem/NOMAD"
@@ -392,8 +394,9 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.log(f"cannot open {v[1]}: {e}")
             return
-        if not is_ref and os.path.abspath(v[1]) in getattr(self, "_stored", {}):
-            self.nomad_ctx = dict(self._stored[os.path.abspath(v[1])])     # the file is also in a NOMAD project
+        if not is_ref:
+            # the file may also be in a NOMAD project (uploaded in this session); else it is a local file only
+            self.nomad_ctx = dict(getattr(self, "_stored", {}).get(os.path.abspath(v[1])) or {})
         self._set_dataset(ds, is_ref)
 
     def _set_dataset(self, ds, is_ref):
@@ -1166,17 +1169,11 @@ class App:
                                         layout=W.Layout(width="200px"))
         self.w_pt_strain = W.Checkbox(value=True, description="local strain", indent=False,
                                       layout=W.Layout(width="130px"))
-        self.w_hpc_dir = W.Text(value="fit4dstem_gpu_job", description="GPU job folder", style=_S, layout=_LS())
-        self.w_hpc_data = W.Text(value="", description="data set on the cluster", placeholder="data/<name>.nxs",
-                                 style=_S, layout=_LS())
-        self.w_hpc_gpus = W.Text(value="1, 4, 4", description="nodes, GPUs/node, tasks/GPU", style=_S, layout=_LS())
-        self.w_hpc_ep = W.BoundedIntText(value=5, min=1, max=100, description="epochs", style=_S,
-                                         layout=W.Layout(width="200px"))
-        self.w_hpc_go = W.Button(description="export SLURM job (whole field of view)", icon="server",
-                                 layout=W.Layout(width="300px"),
-                                 tooltip="writes a folder + .tar.gz with config.json, initial 3D model, calibration, "
-                                         "geometry-only libraries and run.slurm for A100 GPUs (fit4dstem.hpc)")
-        self.w_hpc_go.on_click(lambda _: self._export_hpc())
+        self.w_depth_sigma = W.FloatText(value=10.0, description="layer smoothness σ (pm)", style=_S,
+                                         layout=W.Layout(width="260px"),
+                                         tooltip="Ti displacements of neighbouring depth layers are pulled towards "
+                                                 "equal values (penalty (Δu² + Δw²)/σ² per pair of layers, same "
+                                                 "weight as the other priors); 0 = off")
         self.w_ly_info = W.HTML()
         self.w_ly_img = self._img("900px")
         # visual comparison of data and fitted model
@@ -1270,7 +1267,8 @@ class App:
             W.HBox([self.w_sc_n, self.w_sc_layers, self.w_sc_sig, self.w_sc_it]),
             W.HBox([self.w_sc_nocentral, self.w_sc_go]),
             W.HBox([self.w_pt_it, self.w_pt_strain, self.w_pt_go]),
-            W.HBox([self.w_hpc_dir, self.w_hpc_data]), W.HBox([self.w_hpc_gpus, self.w_hpc_ep, self.w_hpc_go]),
+            W.HBox([self.w_depth_sigma, W.HTML("<small>applies to all multi-layer fits (steps 7, 8, depth "
+                                               "fits); GPU runs of the whole field of view: tab 5</small>")]),
             self.w_ly_info,
             self.w_ly_img])
         acc_l = W.Accordion(children=[layers_box])
@@ -2359,7 +2357,8 @@ class App:
                      f"{sim.NX} x {sim.NY} px")
             opt = scm.RefineOptions(iterations=self.w_sc_it.value, exclude_central=self.w_sc_nocentral.value,
                                     gradient_weight=float(self.w_gradw.value or 0.0),
-                                    sigma_tilt_cells=self.w_sc_sig.value)
+                                    sigma_tilt_cells=self.w_sc_sig.value,
+                                    sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)))
             exp = scm.ExperimentInterpolator(self.ds, self.cal, model)
             self.sample_model = sm
             self.sample_results = scm.refine_region(sim, sm, cells, exp, model, opt, log=self.log,
@@ -2385,7 +2384,8 @@ class App:
                                       B=meta.get("debye_waller_B"), absorption=meta.get("absorption", 0.0),
                                       alpha_mrad=self.cal.radius_px * self.cal.mrad_per_px)
             opt = ptm.PtychoOptions(iterations=self.w_pt_it.value, exclude_central=self.w_sc_nocentral.value,
-                                    sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value)
+                                    sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value,
+                                    sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)))
             exp = scm.ExperimentInterpolator(self.ds, self.cal, model)
             ref = ptm.PtychoRefiner(sim, sm, exp, model, opt)
             roi = self._roi(self.w_roi.value, self.ds.scan_shape) or sm.info.get("roi")
@@ -2397,33 +2397,6 @@ class App:
             c1 = np.median([r["chi2"] for r in self.sample_results])
             self.w_ly_info.value = (f"<b>parametrized ptychography</b>: {len(cells)} columns, median reduced chi2 "
                                     f"{c0:.2f} -> {c1:.2f}")
-        self.job.run(work)
-
-    def _export_hpc(self):
-        def work():
-            from . import hpc
-            if self.sample_model is None:
-                raise ValueError("build the 3D model first (step 7); it initialises the whole field of view")
-            sm = self.sample_model
-            model = self._make_model()
-            names = model.names
-            bto = "BaTiO3" if "BaTiO3" in names else names[0]
-            meta = model.libs[bto].meta
-            nodes, gpn, tpg = [int(float(v)) for v in self.w_hpc_gpus.value.replace(";", ",").split(",")[:3]]
-            sy, sx = self.ds.scan_shape
-            sim = dict(materials=[bto, "SrTiO3" if "SrTiO3" in names else bto], zone=meta["zone"],
-                       energy_eV=meta["energy_eV"], n_sc=self.w_sc_n.value, px_per_cell=[48, 50],
-                       slices_per_cell=int(meta.get("slices_per_cell") or 6), B=meta.get("debye_waller_B"),
-                       absorption=float(meta.get("absorption", 0.0)),
-                       alpha_mrad=float(self.cal.radius_px * self.cal.mrad_per_px), backend="gpu")
-            opt = ptm.PtychoOptions(iterations=self.w_pt_it.value, exclude_central=self.w_sc_nocentral.value,
-                                    sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value)
-            tar, cfg = hpc.export_job(self.w_hpc_dir.value, self.w_hpc_data.value or "data/dataset.nxs", self.cal,
-                                      dict(model.libs), sm, (0, sy, 0, sx), sim, opt, epochs=self.w_hpc_ep.value,
-                                      slurm=dict(nodes=nodes, gpus_per_node=gpn, tasks_per_gpu=tpg),
-                                      seconds_per_visit=12)
-            self.log(f"GPU job written: {tar} (submit with sbatch run.slurm on the cluster)")
-            self.w_ly_info.value = f"<b>GPU job</b>: {tar}"
         self.job.run(work)
 
     @staticmethod
@@ -2512,6 +2485,7 @@ class App:
             if self.w_cmp_meth.value == "transfer":
                 return self._compare_depth_transfer(red, p, fit, ys, xs)
             r = dp.fit_depth_pattern(red, fit.model, p, n_slabs=self.w_cmp_dn.value, log=self.log,
+                                     sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)) or None,
                                      progress=self.job.progress, stop=self.job.stopped,
                                      gradient_weight=float(self.w_gradw.value or 0.0),
                                      fit_absorption=self.w_cmp_abs.value, fit_tilt=self.w_cmp_tilt.value)
@@ -2562,6 +2536,7 @@ class App:
                  f"{len(ug) * len(wg) * lt.nbytes_per_matrix() / 1e9:.1f} GB")
         lt.precompute(ug, wg, progress=self.job.progress, stop=self.job.stopped, log=self.log)
         out = tf.fit_layers_transfer(red, model, p, lt, k, mask, N, gradient_weight=float(self.w_gradw.value or 0),
+                                     sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)) or None,
                                      fit_tilt=self.w_cmp_tilt.value, log=self.log)
         rows = "".join(f"<tr><td>{i + 1}</td><td>{a:.1f} ± {sa:.1f}</td><td>{w_:.1f} ± {sw:.1f}</td></tr>"
                        for i, ((a, w_), (sa, sw)) in enumerate(zip(out["params"], out["sigma"])))
@@ -2616,6 +2591,7 @@ class App:
                 self.job.progress(k / len(regs), f"depth fit region {k + 1}/{len(regs)}")
                 res = dp.fit_depth(pats, self.model, mat, self.w_d_n.value, float(np.median(ts)), tilts,
                                    start=(u0, w0), regularization=self.w_d_reg.value, free_boundary=self.w_d_free.value,
+                                   sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)) or None,
                                    device=self.w_b_dev.value, log=self.log, stop=self.job.stopped)
                 res.info.update(region=(y0, y1, x0, x1), material=mat)
                 out.append(res)
@@ -2787,6 +2763,346 @@ class App:
                 + link
         self.job.run(work, err=lambda e: self._status(self.w_nm_status4, str(e), False))
 
+
+    # ================================================================== tab 5: GPU cluster (via NOMAD)
+    def _tab_gpu(self):
+        """Prepare the coarse-to-fine reconstruction of the whole field of view for a SLURM GPU cluster: the job is
+        stored in the NOMAD project; one command on the user's computer starts it on the cluster."""
+        def it(v, lo, hi, d, w="260px", step=1, tip=""):
+            return W.BoundedIntText(value=v, min=lo, max=hi, step=step, description=d, style=_S,
+                                    layout=W.Layout(width=w), tooltip=tip)
+
+        def fl(v, d, w="260px", tip=""):
+            return W.FloatText(value=v, description=d, style=_S, layout=W.Layout(width=w), tooltip=tip)
+
+        def tx(v, d, w="260px", ph="", tip=""):
+            return W.Text(value=v, description=d, placeholder=ph, style=_S, layout=W.Layout(width=w), tooltip=tip)
+        # 1 prerequisites
+        self.w_g_check = W.HTML()
+        b_chk = W.Button(description="check", icon="refresh", layout=W.Layout(width="100px"))
+        b_chk.on_click(lambda _: self._g_check())
+        b_lat = W.Button(description="find lattice", icon="th", layout=W.Layout(width="160px"))
+        b_lat.on_click(lambda _: self._find_lattice())
+        b_bg = W.Button(description="background (automatic σ)", icon="magic", layout=W.Layout(width="210px"))
+        b_bg.on_click(lambda _: self._bg_auto())
+        b_full = W.Button(description="full pass (beam positions, counts)", icon="play",
+                          layout=W.Layout(width="260px"))
+        b_full.on_click(lambda _: self._full_pass())
+        # 2 sample model
+        self.w_g_region = tx("", "region y0,y1,x0,x1", "420px", "whole field of view (scan pixels)")
+        self.w_g_init = W.Dropdown(options=[("automatic (best available)", "auto"), ("3D model of step 7", "model"),
+                                            ("map fits (tab 3)", "maps"),
+                                            ("thickness ramp + tilt field (line fits)", "lines"),
+                                            ("constant thickness, tilt 0", "const")], value="auto",
+                                   description="start values", style=_S, layout=W.Layout(width="420px"))
+        self.w_g_t0 = fl(80.0, "constant thickness (nm)")
+        self.w_g_layers = it(3, 1, 8, "depth layers")
+        self.w_g_nsc = it(9, 3, 21, "supercell (columns)", step=2)
+        self.w_g_margin = it(5, 1, 20, "margin (columns)")
+        # 3 schedule
+        self.w_g_fine = it(10, 1, 200, "epochs, finest grid")
+        self.w_g_seg = it(1, 1, 64, "finest segment (columns)")
+        self.w_g_itc = it(4, 1, 50, "iterations, segments")
+        self.w_g_itf = it(4, 1, 50, "iterations, columns")
+        self.w_g_classify = W.Dropdown(options=[("from the Z contrast (total counts)", "z_contrast"),
+                                                ("keep the start values", "none")], value="z_contrast",
+                                       description="SrTiO3 / BaTiO3", style=_S, layout=W.Layout(width="420px"))
+        self.w_g_mtest = W.Checkbox(value=True, description="also fit every line as BaTiO3 and SrTiO3 (check)",
+                                    indent=False, layout=W.Layout(width="360px"))
+        self.w_g_period = fl(6.67, "layer period (nm)", tip="0: from the data")
+        self.w_g_mix = fl(1.0, "Ba/Sr intermixing (cells)")
+        self.w_g_conf = it(5, 1, 16, "A-site configurations")
+        # 4 priors
+        self.w_g_sigt = fl(1.5, "σ tilt spreading (cells)")
+        self.w_g_tprior = fl(0.5, "σ tilt prior (mrad)")
+        self.w_g_sdepth = fl(10.0, "layer smoothness σ (pm)", tip="Ti displacements of neighbouring depth layers "
+                                                                  "pulled towards equal values; 0 = off")
+        self.w_g_strain = W.Checkbox(value=True, description="refine local strain", indent=False,
+                                     layout=W.Layout(width="170px"))
+        self.w_g_central = W.Checkbox(value=False, description="leave the central disc out", indent=False,
+                                      layout=W.Layout(width="200px"))
+        # 5 SLURM
+        self.w_g_part = tx("gpu_a100", "partition")
+        self.w_g_gres = tx("a10080gb", "GPU type (--gres)", tip="gpu:<type>:<n>; empty: gpu:<n>")
+        self.w_g_nodes = it(2, 1, 64, "nodes")
+        self.w_g_maxn = it(2, 0, 64, "max nodes per job", tip="0: no limit")
+        self.w_g_gpn = it(2, 1, 16, "GPUs per node")
+        self.w_g_tpg = it(4, 1, 16, "tasks per GPU")
+        self.w_g_time = tx("3-00:00:00", "time limit per epoch", tip="SLURM --time (days-hh:mm:ss)")
+        self.w_g_cpus = it(2, 1, 64, "CPUs per task")
+        self.w_g_mem = tx("4G", "memory per CPU")
+        self.w_g_account = tx("", "account", ph="(none)")
+        self.w_g_modules = tx("python/3.12.3 cuda/12.9.0", "modules", "420px", tip="module load ... (empty: none)")
+        self.w_g_venv = tx("~/venvs/fit4dstem", "Python environment")
+        self.w_g_email = tx("", "e-mail (SLURM)", "420px", "SLURM sends one when an epoch ends or fails")
+        self.w_g_name = tx("", "job name", ph="from the data set")
+        self.w_g_spv = fl(8.9, "s per column (one GPU)", tip="for the time estimate (A100: 8.9 s)")
+        self.w_g_info = W.HTML()
+        for w in (self.w_g_nodes, self.w_g_gpn, self.w_g_tpg, self.w_g_spv, self.w_g_fine, self.w_g_maxn,
+                  self.w_g_time):
+            w.observe(lambda ch: self._g_estimate(), names="value")
+        # 6 NOMAD
+        self.w_g_target = W.Dropdown(options=[("project of the data set", "data"), ("project chosen in tab 1",
+                                                                                     "project")],
+                                     value="data", description="NOMAD project", style=_S,
+                                     layout=W.Layout(width="420px"))
+        self.w_g_folder = tx("hpc_jobs", "folder in the project")
+        self.w_g_days = it(30, 1, 365, "token valid (days)", tip="the cluster fetches and pushes with this token")
+        self.w_g_chunk = it(32, 1, 1024, "chunk size (MB)", tip="NOMAD limits the size of one request")
+        self.w_g_host = tx("hpc", "ssh host (your computer)")
+        self.w_g_go = W.Button(description="prepare the package and store it in NOMAD", icon="cloud-upload",
+                               button_style="primary", layout=W.Layout(width="360px"))
+        self.w_g_go.on_click(lambda _: self._g_prepare())
+        self.w_g_status = W.HTML()
+        self.w_g_cmd = W.Textarea(layout=W.Layout(width="98%", height="96px"), placeholder="the start command "
+                                  "appears here")
+        self._g_estimate()
+
+        def sec(t):
+            return W.HTML(f"<b>{t}</b>")
+        return W.VBox([
+            W.HTML("The whole field of view is reconstructed on a GPU cluster: one averaged pattern per line along "
+                   "the layers, then halves, quarters, … down to one pattern per unit-cell column, then epochs on "
+                   "the finest grid (parametrized ptychography with back-propagated gradients). Prepare it here; "
+                   "the package goes into the NOMAD project, the cluster fetches it and the data set from NOMAD "
+                   "(in chunks) and pushes the maps of every epoch back to the same project."),
+            sec("1 Calibration (tab 2) and start values (tab 3)"), W.HBox([b_chk, b_lat, b_bg, b_full]),
+            self.w_g_check,
+            sec("2 Sample model"), W.HBox([self.w_g_region, self.w_g_init]),
+            W.HBox([self.w_g_t0, self.w_g_layers, self.w_g_nsc, self.w_g_margin]),
+            sec("3 Epochs"), W.HBox([self.w_g_fine, self.w_g_seg, self.w_g_itc, self.w_g_itf]),
+            W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
+            sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
+            W.HBox([self.w_g_strain, self.w_g_central]),
+            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time]),
+            W.HBox([self.w_g_nodes, self.w_g_maxn, self.w_g_gpn, self.w_g_tpg]),
+            W.HBox([self.w_g_cpus, self.w_g_mem, self.w_g_account]), W.HBox([self.w_g_modules, self.w_g_venv]),
+            W.HBox([self.w_g_email, self.w_g_name]), W.HBox([self.w_g_spv]), self.w_g_info,
+            sec("6 NOMAD and start"), W.HBox([self.w_g_target, self.w_g_folder]),
+            W.HBox([self.w_g_days, self.w_g_chunk, self.w_g_host]), self.w_g_go, self.w_g_status, self.w_g_cmd])
+
+    def _g_slurm(self):
+        nodes, maxn = int(self.w_g_nodes.value), int(self.w_g_maxn.value)
+        if maxn and nodes > maxn:
+            raise ValueError(f"{nodes} nodes requested, at most {maxn} per job")
+        env = (f"module load {self.w_g_modules.value.strip()}\n" if self.w_g_modules.value.strip() else "")
+        venv = self.w_g_venv.value.strip() or "~/venvs/fit4dstem"
+        return dict(nodes=nodes, max_nodes=maxn or None, gpus_per_node=int(self.w_g_gpn.value),
+                    tasks_per_gpu=int(self.w_g_tpg.value), partition=self.w_g_part.value.strip(),
+                    gres_type=self.w_g_gres.value.strip(), cpus_per_task=int(self.w_g_cpus.value),
+                    mem_per_cpu=self.w_g_mem.value.strip(), time=self.w_g_time.value.strip(),
+                    account=self.w_g_account.value.strip(), env_setup=env + f"source {venv}/bin/activate",
+                    job_name=self._g_job_name())
+
+    def _g_job_name(self):
+        n = self.w_g_name.value.strip()
+        if not n:
+            src = (self.nomad_ctx or {}).get("path") or getattr(self.ds, "name", "") or "scan"
+            n = "f4d_" + os.path.splitext(os.path.basename(str(src)))[0]
+        n = "".join(c if c.isalnum() or c in "-_" else "_" for c in n)
+        return n[:40]
+
+    @staticmethod
+    def _g_hours(t):
+        t = str(t).strip()
+        d, _, hms = t.partition("-") if "-" in t else ("0", "", t)
+        p = [float(v) for v in hms.split(":")] + [0, 0]
+        return float(d) * 24 + p[0] + p[1] / 60 + p[2] / 3600
+
+    def _g_estimate(self):
+        try:
+            gpus = int(self.w_g_nodes.value) * int(self.w_g_gpn.value)
+            tasks = gpus * int(self.w_g_tpg.value)
+            maxn = int(self.w_g_maxn.value)
+            n_cols = None
+            if self.ds is not None:
+                sy, sx = self.ds.scan_shape
+                a = (cr.MATERIALS["BaTiO3"].a / 10) / max(float(self.w_step.value or 0.3), 1e-3)
+                n_cols = sy * sx / a ** 2
+            msg = f"= <b>{gpus} GPU(s)</b>, {tasks} tasks per epoch job"
+            if maxn and int(self.w_g_nodes.value) > maxn:
+                msg += f" — <span style='color:#b00020'>more nodes than allowed ({maxn})</span>"
+            if n_cols:
+                spv = float(self.w_g_spv.value or 0)
+                hi = n_cols * spv / gpus / 3600                     # one task per GPU effectively
+                lo = hi / max(1, int(self.w_g_tpg.value))           # if the tasks on a GPU overlap fully
+                lim = self._g_hours(self.w_g_time.value)
+                fine = int(self.w_g_fine.value)
+                msg += (f"; ≈ {n_cols:,.0f} columns: one epoch on the finest grid {lo:.1f}–{hi:.1f} h, all "
+                        f"{fine} finest epochs {fine * lo / 24:.1f}–{fine * hi / 24:.1f} days (+ coarse epochs ≈ one "
+                        f"finest epoch)")
+                if hi > lim:
+                    msg += (f" — <span style='color:#b00020'>an epoch may need more than the time limit "
+                            f"({lim:.0f} h): it is continued by the next job (./submit.sh)</span>")
+            self.w_g_info.value = f"<small>{msg}</small>"
+        except Exception:  # noqa: BLE001
+            self.w_g_info.value = ""
+
+    def _g_data_location(self):
+        """(url, upload_id, path) of the data set in NOMAD, or None."""
+        c = self.nomad_ctx or {}
+        if c.get("upload_id") and c.get("path"):           # opened from NOMAD, or uploaded and stored in a project
+            return c["url"], c["upload_id"], c["path"]
+        return None
+
+    def _g_check(self):
+        rows = []
+
+        def row(ok, text):
+            rows.append(f"{'✅' if ok else '⬜'} {text}")
+        cal = self.cal
+        row(self.ds is not None, "data set opened (tab 1)" + (
+            f": {self.ds.scan_shape[0]} × {self.ds.scan_shape[1]} patterns" if self.ds is not None else ""))
+        loc = self._g_data_location() if self.ds is not None else None
+        row(loc is not None, "data set in NOMAD" + (f" (upload {loc[1]}, {loc[2]})" if loc else
+                                                    ": open it from NOMAD (tab 1) or upload it to a project"))
+        row(cal is not None and bool(cal.mrad_per_px), "lattice, crystal axes and scale (tab 2)")
+        row(cal is not None and cal.bg_method != "none", "background subtraction" + (
+            f": {cal.bg_method}, σ {cal.bg_sigma:.1f} px" if cal is not None else ""))
+        row(cal is not None and cal.centre_map is not None and cal.centre_map_source != "none",
+            "full pass: beam position and lattice of every pattern, total counts")
+        row(bool(self.libs), "libraries loaded (tab 3): " + (", ".join(self.libs) or "none"))
+        src = self._g_start_source(dry=True)
+        row(src != "const", f"start values: {dict(model='3D model of step 7', maps='map fits', lines='thickness ramp + tilt field', const='constant thickness (no fits yet)')[src]}")
+        row(self.line_avg is not None, "layer angle" + (f": {self.line_avg.groups.angle_deg:.2f}°" if self.line_avg
+                                                         is not None else f" (tab 3; now {self.w_ly_angle.value}°)"))
+        self.w_g_check.value = "<small>" + "<br>".join(rows) + "</small>"
+        self._g_estimate()
+
+    def _g_start_source(self, dry=False):
+        v = self.w_g_init.value
+        if v != "auto":
+            return v
+        if self.sample_model is not None and self.sample_model.n_layers == self.w_g_layers.value:
+            return "model"
+        R = self.result
+        if R is not None and R.params.shape[-1] >= 6 and np.isfinite(R.params[..., 0]).mean() > 0.5:
+            return "maps"
+        if self.ramp is not None and self.tilt_field is not None:
+            return "lines"
+        return "const"
+
+    def _g_initial_model(self, region):
+        sy, sx = self.ds.scan_shape
+        N = int(self.w_g_layers.value)
+        model = self._make_model()
+        names = model.names
+        bto = "BaTiO3" if "BaTiO3" in names else names[0]
+        mats = (cr.MATERIALS[bto], cr.MATERIALS.get("SrTiO3", cr.MATERIALS[bto]))
+        angle = self.line_avg.groups.angle_deg if self.line_avg is not None else float(self.w_ly_angle.value or 0)
+        src = self._g_start_source()
+        if src == "model":
+            sm = self.sample_model
+            if sm is None:
+                raise ValueError("no 3D model (step 7)")
+            if sm.n_layers != N:
+                raise ValueError(f"the 3D model has {sm.n_layers} layers, {N} are chosen")
+        else:
+            Pm = np.full((sy, sx, 6), np.nan)
+            if src == "maps":
+                R = self.result
+                ry0, _, rx0, _ = R.info.get("roi") or (0, 0, 0, 0)
+                Ry, Rx = R.params.shape[:2]
+                Pm[ry0:ry0 + Ry, rx0:rx0 + Rx] = R.params[..., :6]
+            elif src == "lines":
+                s_px, p_px = ly._coords((sy, sx), angle)
+                Y, X = np.mgrid[0:sy, 0:sx]
+                Pm[..., 0] = self.ramp(s_px, p_px)
+                Pm[..., 1:3] = self.tilt_field(Y.ravel().astype(float), X.ravel().astype(float)).reshape(sy, sx, 2)
+                Pm[..., 3:6] = 0.0
+            else:
+                Pm[..., 0] = float(self.w_g_t0.value)
+                Pm[..., 1:6] = 0.0
+            sm = scm.SampleModel.from_maps((sy, sx), self.w_step.value, mats[0].a / 10, angle, region, Pm,
+                                           n_layers=N, margin_cells=int(self.w_g_margin.value))
+        if self.w_g_classify.value == "z_contrast":
+            sm.sto[:] = False                        # assigned from the Z contrast in the first epoch
+        sm.strain = ptm.initial_strain(sm, mats)
+        sm.x_sr = sm.sto.astype(float) if self.w_g_classify.value != "z_contrast" else np.zeros(sm.shape)
+        return sm, model, bto, src
+
+    def _g_prepare(self):
+        def work():
+            from . import hpcjob as hj
+            if self.ds is None:
+                raise ValueError("open the data set first (tab 1)")
+            loc = self._g_data_location()
+            if loc is None:
+                raise ValueError("the data set must be in NOMAD: open it from a NOMAD upload (tab 1) or upload it "
+                                 "to a project there")
+            if self.cal is None or self.cal.centre_map is None or self.cal.centre_map_source == "none":
+                raise ValueError("calibrate first: lattice, background and full pass (section 1 / tab 2)")
+            data_url, data_upload, data_path = loc
+            if self.w_g_target.value == "project" and self.project.connected and self.project.selected():
+                url, token, upload = self.project.url, self.project.token, self.project.selected()
+            else:
+                url, upload = data_url, data_upload
+                token = self.project.token if (self.project.connected and self.project.url.rstrip("/") ==
+                                               str(data_url).rstrip("/")) else self.w_nm_token.value.strip()
+            if not token:
+                raise ValueError("no NOMAD login: use the dashboard in NOMAD or enter an API token in tab 1")
+            sy, sx = self.ds.scan_shape
+            region = self._roi(self.w_g_region.value, (sy, sx)) or (0, sy, 0, sx)
+            self.job.progress(0.05, "initial 3D model")
+            sm, model, bto, src = self._g_initial_model(region)
+            meta = model.libs[bto].meta
+            sim = dict(materials=[bto, "SrTiO3" if "SrTiO3" in model.names else bto], zone=meta["zone"],
+                       energy_eV=meta["energy_eV"], n_sc=int(self.w_g_nsc.value), px_per_cell=[48, 50],
+                       slices_per_cell=int(meta.get("slices_per_cell") or 6), B=meta.get("debye_waller_B"),
+                       absorption=float(meta.get("absorption", 0.0)),
+                       alpha_mrad=float(self.cal.radius_px * self.cal.mrad_per_px), backend="gpu")
+            opt = ptm.PtychoOptions(iterations=int(self.w_g_itf.value), exclude_central=self.w_g_central.value,
+                                    sigma_tilt_cells=float(self.w_g_sigt.value),
+                                    sigma_tilt_prior=float(self.w_g_tprior.value),
+                                    refine_strain=self.w_g_strain.value, configurations=int(self.w_g_conf.value),
+                                    sigma_depth_pm=max(0.0, float(self.w_g_sdepth.value or 0.0)))
+            per = float(self.w_g_period.value or 0.0)
+            sch = dict(finest_epochs=int(self.w_g_fine.value), finest_segment=int(self.w_g_seg.value),
+                       iterations_coarse=int(self.w_g_itc.value), material_test=self.w_g_mtest.value,
+                       classify=self.w_g_classify.value, intermix_cells=float(self.w_g_mix.value),
+                       layer_period_nm=per if per > 0 else None)
+            sl = self._g_slurm()
+            name = sl["job_name"]
+            folder = "/".join(s for s in (self.w_g_folder.value.strip().strip("/"), name) if s)
+            nomad = dict(api=url, upload_id=upload, folder=folder, results=folder + "/results",
+                         chunk_mb=int(self.w_g_chunk.value), token_file=".nomad_token")
+            job_dir = os.path.join(self.work_dir, "hpc_jobs", name)
+            if os.path.isdir(job_dir):
+                shutil.rmtree(job_dir)
+            cnt = None
+            if self.cal.counts_map is not None and self.cal.counts_map.shape == (sy, sx):
+                cnt = self.cal.counts_map
+            self.job.progress(0.15, "job folder")
+            _tar, P = hj.export_job(job_dir, "data/" + os.path.basename(data_path), self.cal, dict(model.libs), sm,
+                                    region, sim, opt, sch, sl, email=self.w_g_email.value.strip() or None,
+                                    dataset_name=os.path.basename(data_path),
+                                    seconds_per_visit=float(self.w_g_spv.value or 0) or None, nomad=nomad,
+                                    total_counts_map=cnt, with_code=True)
+            t0 = time.time()
+
+            def prog(sent, total):
+                self.job.progress(0.2 + 0.75 * sent / max(total, 1), f"storing in NOMAD: {sent / 1e6:.1f} of "
+                                  f"{total / 1e6:.1f} MB ({sent / 1e6 / max(time.time() - t0, 1e-3):.1f} MB/s)")
+            r = hj.stage_in_nomad(job_dir, url, token, upload, folder, data_upload, data_path,
+                                  chunk_mb=int(self.w_g_chunk.value), host=self.w_g_host.value.strip() or "hpc",
+                                  modules=self.w_g_modules.value.strip(), venv=self.w_g_venv.value.strip(),
+                                  token_days=int(self.w_g_days.value), progress=prog, log=self.log)
+            self.w_g_cmd.value = r["command"]
+            from .nomad_project import gui_url
+            link = gui_url(url, upload)
+            n_fine = sum(p["kind"] == "finest" for p in P)
+            self.w_g_status.value = _html_ok(
+                f"package stored in NOMAD upload {upload}, folder <code>{html.escape(folder)}</code> ({r['files']} "
+                f"files, {r['requests']} request(s) of ≤ {int(self.w_g_chunk.value)} MB); {len(P)} epochs "
+                f"({len(P) - n_fine} coarse, {n_fine} on the finest grid), start values: {src}. "
+                f"<b>Run the command below on your computer</b> (PowerShell, cmd or a Linux/macOS terminal with "
+                f"ssh access to <code>{html.escape(self.w_g_host.value)}</code>): it copies the job and the data "
+                f"set to the cluster and submits the epochs; running it again resumes. Results of every epoch: "
+                f"<code>{html.escape(folder)}/results</code>"
+                + (f" · <a href='{link}' target='_blank' rel='noopener'>open the project</a>" if link else "")
+                + f". The command contains an access token valid for {r['token_days']:.0f} days: do not share it.")
+            self.log(f"GPU job {name}: stored in NOMAD {upload}/{folder}; start command shown in tab 5")
+        self.job.run(work, err=lambda e: self._status(self.w_g_status, str(e), False))
 
 def main(data_dir=None, work_dir=None):
     """Display the app in a notebook."""

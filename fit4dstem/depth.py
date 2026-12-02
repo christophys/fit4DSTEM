@@ -122,7 +122,7 @@ def slab_segments(n_total, params, fractions):
 
 
 def fit_depth(patterns, model: fm.DetectorModel, material, n_slabs=2, thickness_nm=None, tilts=None,
-              start=None, regularization=0.02, free_boundary=False, sampling=0.08, slices_per_cell=None,
+              start=None, regularization=0.02, sigma_depth_pm=None, free_boundary=False, sampling=0.08, slices_per_cell=None,
               absorption=None, B=None, device="cpu", max_nfev=12, log=None, progress=None, stop=None,
               fit_background=True):
     """Joint slab fit of a group of reduced patterns (fitting.Reduced) of one material.
@@ -162,6 +162,9 @@ def fit_depth(patterns, model: fm.DetectorModel, material, n_slabs=2, thickness_
             res.append(ya - fm._anscombe(M))
         mean = par.mean(0)
         reg = np.sqrt(regularization) * (par - mean).ravel() / 1.0
+        if sigma_depth_pm:                         # smoothness: neighbouring slabs pulled towards equal values
+            nres = sum(len(x) for x in res)
+            reg = np.concatenate([reg, np.diff(par, axis=0).ravel() / sigma_depth_pm * np.sqrt(nres / 100.0)])
         if progress:
             progress(min(0.99, prop.n_runs / (max_nfev * (len(p) + 1))), f"depth fit: {prop.n_runs} multislice runs, "
                      f"{time.time() - t0:.0f} s")
@@ -208,6 +211,7 @@ def fit_depth(patterns, model: fm.DetectorModel, material, n_slabs=2, thickness_
 
 
 def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None, regularization=0.02, max_nfev=15,
+                      sigma_depth_pm=None,
                       sampling=None, log=None, progress=None, stop=None, fit_background=True, gradient_weight=0.0,
                       fit_absorption=False, absorption=None, absorption_range=(0.0, 0.25), fit_tilt=False,
                       tilt_range_mrad=0.5, single_only=False, max_nfev_single=None):
@@ -279,6 +283,8 @@ def fit_depth_pattern(red, model: fm.DetectorModel, p, n_slabs=3, material=None,
             rg = fm.gradient_residuals(red.y, M, *pairs)
             r = np.concatenate([np.sqrt(1 - lam) * r, np.sqrt(lam) * rg])
         reg = np.sqrt(regularization) * (par - par.mean(0)).ravel() if n > 1 else np.zeros(0)
+        if sigma_depth_pm and n > 1:               # smoothness: neighbouring layers pulled towards equal values
+            reg = np.concatenate([reg, np.diff(par, axis=0).ravel() / sigma_depth_pm * np.sqrt(len(r) / 100.0)])
         if progress:
             progress(min(0.99, prop.n_runs / (max_nfev * (2 * N + n_extra + 3) + 3)),
                      f"depth fit: {prop.n_runs} multislice runs, {time.time() - t0:.0f} s")

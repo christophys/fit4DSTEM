@@ -15,6 +15,7 @@ The tool is a widget app with four tabs. It runs in **Jupyter**, as a **Voilà**
 | **2 Calibrate** | Works on a **coarse sample** of patterns that covers the whole scan. It finds the disc radius and edge, the lattice of the discs and the **polynomial distortions** (orders 2…N, e.g. from the energy filter, vanishing at the centre). It also finds **weak discs at half-cell positions** (a centred pattern such as perovskite ⟨100⟩, where the odd reflections are weak). It fits the **incoherent background** from the gaps between the discs, with the smoothing chosen by cross-validation on whole left-out gaps. It assigns the crystal zone and checks the angular scale against the convergence angle and the disc radius of the vacuum reference. If another zone axis fits better, it says so. It builds the **beam-position map**: interpolated from the coarse sample, then refined by a full pass over all patterns. From the **vacuum reference** it gets the descan and hence the **beam deflection** (projected field). |
 | **3 Fit maps** | Fits thickness, tilt, Ti displacement (u in-plane, w along growth) and SrTiO₃ fraction for every pattern. Neighbouring patterns are used as starting points, and refinement passes escape local minima. A **model-based lattice refinement** gives strain and beam position. Maps can be **smoothed** (Gaussian, optionally **layer-aware** so that the sharp interfaces stay sharp). The tab also gives **strain** relative to the mean BaTiO₃ lattice, the **polarization** (Born effective charges), the **field**, and a **depth-resolved** (slab) Ti displacement. Rocking-curve libraries are built here. |
 | **4 Export** | **NXem** (NeXus) file of all maps, validated with `pynxtools`. **NOMAD ELN** entry based on `MappingMeasurement` of [nomad-measurements](https://github.com/FAIRmat-NFDI/nomad-measurements). **Workflow** archive (`workflow2`: data + reference + libraries → load → calibrate → fit → export → NXem + ELN), with a **preview of the workflow graph**. Upload to NOMAD. |
+| **5 GPU cluster** | Prepares the coarse-to-fine reconstruction of the whole field of view for a **SLURM GPU cluster**: checks calibration and background (tab 2, with shortcut buttons) and the start values, then sets the sample model, epochs, priors (incl. the **smoothness of the Ti displacement along the beam**), and SLURM resources (partition, GPU type, nodes, GPUs per node, tasks per GPU, time limit, modules), with a time estimate. The package (configuration, initial 3D model, calibration, geometry libraries, scripts and the code) is **stored in the NOMAD project of the data set**, in chunks. The tab shows **one command** for your computer: it sends a start script through `ssh`; the cluster then fetches the job and the data set from NOMAD (in chunks, resumable), sets up Python, submits the epochs, and **pushes the maps of every epoch to the same NOMAD project**. |
 
 | | |
 |---|---|
@@ -271,6 +272,41 @@ does).
   * Tasks are spread over GPUs and nodes, optionally several per A100 through CUDA MPS.
   * `python -m fit4dstem.hpc benchmark config.json` measures the seconds per probe position on the cluster.
     `run-local` runs the whole job without SLURM.
+
+### GPU cluster via NOMAD (tab 5, `fit4dstem.nomad_hpc`)
+
+1. Open the data set from a NOMAD upload (tab 1), calibrate it (tab 2: lattice, background, full pass) and load the
+   libraries (tab 3). Line fits (thickness ramp + tilt field), map fits or the 3D model of step 7 give better start
+   values; without them the job starts from a constant thickness.
+2. Set the parameters in tab 5 and press *prepare the package and store it in NOMAD*. The job goes into
+   `hpc_jobs/<job name>/` of the data set's project (or the project chosen in tab 1). Every request is at most the
+   chunk size (32 MB by default): small files are grouped into zips, larger files are stored as numbered parts with
+   a manifest (size + SHA-256) and joined again on the cluster.
+3. Run the command shown (PowerShell, cmd, bash or zsh, on a computer with `ssh <host>` access to the cluster):
+
+       echo <start script, base64> | ssh hpc "umask 077; mkdir -p ~/fit4dstem_jobs; base64 -di > ...; bash ..."
+
+   The start script deletes itself, keeps the token in `~/fit4dstem_jobs/<job>/.nomad_token` (mode 600), loads the
+   modules, fetches the job and the data set (`GET …/raw/…?offset=&length=` in chunks; an interrupted download
+   continues; the data set is kept once in `~/fit4dstem_jobs/_data/`), creates the Python environment once
+   (`cupy-cuda12x` and the dependencies), and runs `./submit.sh`. Running the command again resumes: finished
+   downloads and epochs are skipped, and nothing is submitted while epochs of the job are still queued.
+4. After every epoch the report (`epochs/eNN_<label>/`: maps as `.npy` + `.jpg`, convergence plot, summary, model)
+   and `history.json` are pushed to `hpc_jobs/<job name>/results/`. If a compute node cannot reach NOMAD, the next
+   epoch or `python -m fit4dstem.hpcjob push config.json` (login node; also run by `./submit.sh`) pushes them.
+
+The cluster uses a NOMAD **app token** (made by the dashboard, valid for up to 30 days or the maximum the NOMAD
+allows). It is only part of the start command, never stored in NOMAD: do not share the command.
+
+### Smoothness of the Ti displacement along the beam
+
+With several depth layers, a layer displacement that the data do not determine can wander. All multi-layer fits
+(`ptycho` / the GPU job, `supercell.refine_cell`, `depth.fit_depth_pattern`, `depth.fit_depth`,
+`transfer.fit_layers_transfer`) therefore have a penalty that pulls neighbouring layers of a column slightly
+towards equal values: `Σ_L |uw_{L+1} − uw_L|² / σ²` with the same weight as the other priors (`n_pixels / 100`);
+σ = 10 pm by default (`PtychoOptions.sigma_depth_pm`, `RefineOptions.sigma_depth_pm`, `sigma_depth_pm=` of the
+depth fits; dashboard: *layer smoothness σ*, 0 = off). Differences that the data support clearly survive; layers
+without information follow their neighbours.
 
 ### Coarse-to-fine refinement of a whole field of view (`fit4dstem.hpcjob`)
 

@@ -97,11 +97,17 @@ class MockNomad:
                         b = files[path]
                         if "offset" in q:                   # range read (RemoteFile)
                             o = int(q["offset"])
+                            if getattr(mock, "limit", None) and int(q.get("length", len(b))) > mock.limit:
+                                return self._send(413, {"detail": "too large"})
                             b = b[o:o + int(q.get("length", len(b)))]
                         return self._send(200, raw=b)
                     if kind == "raw" and method == "PUT":
                         if uid in mock.published:
                             return self._send(403, {"detail": "published"})
+                        n = int(self.headers.get("Content-Length", 0) or 0)
+                        if getattr(mock, "limit", None) and n > mock.limit:
+                            self.rfile.read(n)
+                            return self._send(413, {"detail": "request entity too large"})
                         self._extract(uid, path, q.get("file_name"))
                         return self._send(200, {"upload_id": uid, "data": {"upload_id": uid}})
                 return self._send(400, {"detail": "unknown"})
@@ -112,7 +118,10 @@ class MockNomad:
                 if not body:                        # empty upload (POST /uploads without a file)
                     return
                 mock.bodies.append(len(body))
-                if not zipfile.is_zipfile(io.BytesIO(body)):        # a single file is stored as it is
+                mock.max_body = max(getattr(mock, "max_body", 0), len(body))
+                is_zip = (file_name or "").lower().endswith(".zip") if file_name else \
+                    zipfile.is_zipfile(io.BytesIO(body))
+                if not is_zip:                                       # a single file is stored as it is
                     name = (folder + "/" + (file_name or "file")) if folder else (file_name or "file")
                     mock.uploads[uid][name.strip("/")] = body
                     return
