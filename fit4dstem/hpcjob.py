@@ -192,9 +192,11 @@ def refine_segment(ref, j, cols, red, sto_override=None, iterations=4, tilt_boun
         tilt, uw = unpack(x)
         loss, _r, gt, gu = ev(tilt, uw, st0, n_cells, grad=True)
         gsum = gu[tied].sum(0)                               # tied parameters: gradients of all their columns
+        reg_d, g_d = pt.depth_smoothness(uw, getattr(opt, "sigma_depth_pm", 0.0),
+                                         wreg * getattr(opt, "reg_depth", 1.0))
         f = loss + wreg * np.sum(((uw - uw0) / sigma_uw_pm) ** 2) + wreg * np.sum(
-            ((tilt - tilt0) / opt.sigma_tilt_prior) ** 2)
-        g_u = gsum + wreg * 2 * (uw - uw0) / sigma_uw_pm ** 2
+            ((tilt - tilt0) / opt.sigma_tilt_prior) ** 2) + reg_d
+        g_u = gsum + wreg * 2 * (uw - uw0) / sigma_uw_pm ** 2 + g_d
         g_t = gt + wreg * 2 * (tilt - tilt0) / opt.sigma_tilt_prior ** 2
         return f, np.r_[g_t * s_t, g_u.ravel() * s_u]
     bounds = [(-tilt_bound / s_t, tilt_bound / s_t)] * 2 + [((-opt.uw_bound - c) / s_u, (opt.uw_bound - c) / s_u)
@@ -518,7 +520,7 @@ def merge(cfg, epoch, phase, log=print):
     for r in recs.values():
         _apply(sm, r, sig)
     info = epoch_info(cfg, sm, epoch)
-    if info["kind"] == "lines" and phase == 1 and cfg["schedule"].get("material_test", True):
+    if info["kind"] == "lines" and phase == 1 and cfg["schedule"].get("classify", "z_contrast") == "z_contrast":
         rows = list(_records(cfg, epoch, 0).values()) + list(recs.values())
         vote = {r["j"]: r["chi2_bto"] - r["chi2_sto"] for r in rows if "chi2_bto" in r}
         from . import crystal as cr
@@ -684,7 +686,44 @@ def report(cfg, epoch, log=print):
     json.dump(summary, open(os.path.join(d, "summary.json"), "w"), indent=1)
     log(f"epoch {epoch} ({info['label']}): reduced chi2 {tot:.4f} (median {med:.4f}); report in {d}")
     notify(cfg, epoch, summary, os.path.join(d, "convergence.jpg"), log)
+    if cfg.get("nomad"):
+        try:
+            push_results(cfg, log=log)
+        except Exception as e:                                   # noqa: BLE001 -- the run goes on; push later
+            log(f"results not pushed to NOMAD ({e}); they are pushed with the next epoch or by "
+                f"'python -m fit4dstem.hpcjob push config.json'")
     return summary
+
+
+def push_results(cfg, log=print):
+    """Push the reports of all epochs not pushed yet (and the history) to the NOMAD project of the job
+    (``cfg['nomad']``: api, upload_id, folder; token in .nomad_token), in chunks.  Returns the epochs pushed."""
+    from . import nomad_hpc as nh
+    nm = cfg.get("nomad") or {}
+    if not nm.get("upload_id"):
+        return []
+    tok_file = hpc._p(cfg, nm.get("token_file", ".nomad_token"))
+    token = os.environ.get("NOMAD_TOKEN") or (open(tok_file).read().strip() if os.path.exists(tok_file) else "")
+    if not token:
+        raise RuntimeError("no NOMAD token (.nomad_token)")
+    api = nh.Api(nm["api"], token, log=log)
+    res = nm.get("results") or (nm["folder"].rstrip("/") + "/results")
+    chunk = float(nm.get("chunk_mb", nh.DEFAULT_CHUNK_MB))
+    done = []
+    for d in sorted(glob.glob(hpc._p(cfg, "epochs/e*_*"))):
+        if not os.path.exists(os.path.join(d, "summary.json")) or os.path.exists(os.path.join(d, ".pushed")):
+            continue
+        name = os.path.basename(d)
+        items = [(f, os.path.basename(f)) for f in sorted(glob.glob(os.path.join(d, "*"))) if os.path.isfile(f)]
+        nh.push(api, nm["upload_id"], items, f"{res}/epochs/{name}", chunk, log=log)
+        open(os.path.join(d, ".pushed"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        done.append(name)
+    top = [(hpc._p(cfg, f), f) for f in ("history.json", "layers.json") if os.path.exists(hpc._p(cfg, f))]
+    if done and top:
+        nh.push(api, nm["upload_id"], top, res, chunk, log=log)
+    if done:
+        log(f"pushed to NOMAD upload {nm['upload_id']}, {res}: {', '.join(done)}")
+    return done
 
 
 def notify(cfg, epoch, summary, attachment=None, log=print):
@@ -759,9 +798,15 @@ SUBMIT_SH = """#!/bin/bash
 # Resumes automatically: epochs with a report (epochs/eNN_*/summary.json) are skipped, an interrupted epoch is
 # continued where it stopped.  Usage:  ./submit.sh            (all remaining epochs)
 #                                      ./submit.sh 5 8        (epochs 5..8 only)
+#                                      ./submit.sh --force   (even if epochs of this job are still queued)
 set -euo pipefail
 cd "$(dirname "$0")"
 {env_setup}
+python -m fit4dstem.hpcjob push config.json || echo "(results not pushed to NOMAD now)"
+if [ "${{1:-}}" = "--force" ]; then shift; elif squeue -h -u "$USER" -o %j 2>/dev/null | grep -q "^{job_name}_e"; then
+  echo "epochs of {job_name} are still queued or running (squeue -u $USER): nothing submitted (./submit.sh --force)"
+  exit 0
+fi
 read NEXT N <<< "$(python -m fit4dstem.hpcjob next config.json)"
 FIRST=${{1:-$NEXT}}; LAST=${{2:-$N}}
 if [ "$FIRST" -gt "$LAST" ]; then echo "all $N epochs are done (python -m fit4dstem.hpcjob status config.json)"; exit 0; fi
@@ -799,8 +844,14 @@ subject says which epoch, e.g. {job_name}_e05_L4_16seg.  The end of the job log 
 
 
 def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options, schedule, slurm, email=None,
-               branch="main", dataset_name=None, seconds_per_visit=None):
-    """Job folder (+ .tar.gz) for the coarse-to-fine run on a SLURM GPU cluster."""
+               branch="main", dataset_name=None, seconds_per_visit=None, nomad=None, total_counts_map=None,
+               with_code=False):
+    """Job folder (+ .tar.gz) for the coarse-to-fine run on a SLURM GPU cluster.
+
+    nomad: dict(api, upload_id, folder[, results, chunk_mb]) -- every epoch is pushed to that NOMAD project;
+    total_counts_map: total counts of every pattern (saves reading all frames for the SrTiO3 / BaTiO3 assignment);
+    with_code: the fit4dstem package is copied into code/ (put on PYTHONPATH by the scripts), so the cluster runs
+    exactly this version."""
     import pickle
     import tarfile
     from dataclasses import asdict
@@ -809,6 +860,11 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
               time="3-00:00:00", account="", env_setup="source ~/venvs/fit4dstem/bin/activate",
               job_name="f4d", gres_type="", max_nodes=None)
     sl.update(slurm or {})
+    if with_code:
+        sl["env_setup"] = sl["env_setup"].rstrip() + '\nexport PYTHONPATH="$PWD/code${PYTHONPATH:+:$PYTHONPATH}"'
+        copy_code(os.path.join(job_dir, "code"))
+    if total_counts_map is not None:
+        np.save(os.path.join(job_dir, "total_counts.npy"), np.asarray(total_counts_map, float))
     if sl["max_nodes"] and sl["nodes"] > sl["max_nodes"]:
         raise ValueError(f"{sl['nodes']} nodes requested, the partition allows {sl['max_nodes']} per job")
     nt = sl["nodes"] * sl["gpus_per_node"] * sl["tasks_per_gpu"]
@@ -823,7 +879,7 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
                region=[int(v) for v in region], simulator=simulator,
                options=asdict(options) if not isinstance(options, dict) else options, schedule=schedule,
                tile_cells=8, slurm=sl, notify=dict(email=email, method="slurm") if email else {},
-               seconds_per_visit=seconds_per_visit)
+               seconds_per_visit=seconds_per_visit, nomad=dict(nomad) if nomad else None)
     with open(os.path.join(job_dir, "config.json"), "w") as f:
         json.dump(cfg, f, indent=1)
     cfg["_dir"] = job_dir
@@ -857,6 +913,49 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
     return tar, P
 
 
+def copy_code(dest):
+    """The installed fit4dstem package (Python files only) into dest/fit4dstem."""
+    import shutil
+    src = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(dest, "fit4dstem")
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    for f in sorted(os.listdir(src)):
+        if f.endswith(".py"):
+            shutil.copy2(os.path.join(src, f), os.path.join(out, f))
+    return out
+
+
+def stage_in_nomad(job_dir, api_url, token, upload_id, folder, data_upload, data_path, chunk_mb=32, host="hpc",
+                   modules="", venv="~/venvs/fit4dstem", token_days=30, progress=None, log=print, api=None):
+    """Store a job folder (written by :func:`export_job` with ``nomad=``) in a NOMAD project, in requests of at
+    most ``chunk_mb``, and make the start command for the user's computer.
+
+    A long-lived app token (``token_days``, at most what NOMAD allows) is created for the cluster: it fetches the
+    job and the data set with it and pushes the results of every epoch.  It is only part of the start command
+    (shown to the user), never stored in NOMAD.  Returns dict(command, script, token_days, requests, files)."""
+    from . import nomad_hpc as nh
+    import shutil
+    api = api or nh.Api(api_url, token, log=log)
+    app_token, days = api.app_token(token_days)
+    shutil.copy2(nh.__file__, os.path.join(job_dir, "nomad_hpc.py"))
+    items = []
+    for root, dirs, files in os.walk(job_dir):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "epochs", "updates", "models", "logs")]
+        for f in files:
+            if f.startswith(".") or f.endswith(".tar.gz"):
+                continue
+            p = os.path.join(root, f)
+            items.append((p, os.path.relpath(p, job_dir).replace(os.sep, "/")))
+    n = nh.push(api, upload_id, items, folder, chunk_mb, progress=progress, log=log)
+    job = os.path.basename(os.path.abspath(job_dir))
+    script = nh.bootstrap_script(job, api_url, upload_id, folder, data_upload, data_path, app_token, modules=modules,
+                                 venv=venv, chunk_mb=chunk_mb)
+    return dict(command=nh.start_command(script, host, job), script=script, token_days=days, requests=n,
+                files=len(items))
+
+
 # ---------------------------------------------------------------------------------------------- local + CLI
 def completed_epochs(cfg):
     """Epochs whose report exists (epochs/eNN_*/summary.json)."""
@@ -885,7 +984,7 @@ def run_local(cfg, tasks=1, epochs=None, log=print):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m fit4dstem.hpcjob")
-    ap.add_argument("command", choices=["plan", "next", "label", "phase", "merge", "evaluate", "report", "benchmark",
+    ap.add_argument("command", choices=["plan", "next", "label", "push", "phase", "merge", "evaluate", "report", "benchmark",
                                         "run-local", "status"])
     ap.add_argument("config")
     ap.add_argument("--epoch", type=int, default=1)
@@ -916,6 +1015,9 @@ def main(argv=None):
         done = set(completed_epochs(cfg))
         nxt = next((e for e in range(1, n + 1) if e not in done), n + 1)
         print(nxt, n)
+    elif a.command == "push":          # reports not yet in the NOMAD project (login node: has internet)
+        if cfg.get("nomad"):
+            push_results(cfg)
     elif a.command == "label":         # label of an epoch, for the SLURM job name
         sm = hpc.load_model(hpc._p(cfg, cfg["model"]))
         print(epoch_info(cfg, sm, a.epoch)["label"])

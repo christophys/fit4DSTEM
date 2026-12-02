@@ -128,7 +128,7 @@ def test_nxem_and_eln(tmp_path):
 def test_app_builds(tmp_path):
     from fit4dstem.app import App
     app = App(data_dir=str(tmp_path), work_dir=str(tmp_path / "w"))
-    assert len(app.tabs.children) == 4
+    assert len(app.tabs.children) == 5                  # 1 load, 2 calibrate, 3 fit, 4 export, 5 GPU cluster
 
 
 def test_nion_convert_npy_and_zip(tmp_path):

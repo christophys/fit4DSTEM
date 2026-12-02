@@ -372,6 +372,32 @@ class PtychoOptions:
     uw_bound: float = 60.0
     tilt_bound: float = 1.0
     configurations: int = 5             # A-site configurations of mixed columns (alternating cell by cell)
+    sigma_depth_pm: float = 10.0        # smoothness along the beam: neighbouring layers of a column are pulled
+    reg_depth: float = 1.0              # ... towards equal displacements (weight; sigma 0 = off)
+
+
+def depth_smoothness(uw, sigma_pm, weight=1.0):
+    """Smoothness of the Ti displacements along the beam: ``weight * sum |uw[.., L+1, :] - uw[.., L, :]|^2 /
+    sigma^2`` over neighbouring layers (uw: (..., N layers, 2)) and its gradient (same shape as uw).  Pulls the
+    layers of a column slightly towards equal values, so that layer displacements the data do not determine stay
+    close to their neighbours instead of wandering.  (0, 0) for sigma <= 0 or a single layer."""
+    uw = np.asarray(uw, float)
+    g = np.zeros_like(uw)
+    if not sigma_pm or sigma_pm <= 0 or uw.shape[-2] < 2 or not weight:
+        return 0.0, g
+    d = np.diff(uw, axis=-2)
+    c = weight / float(sigma_pm) ** 2
+    g[..., 1:, :] += 2 * c * d
+    g[..., :-1, :] -= 2 * c * d
+    return float(c * np.sum(d ** 2)), g
+
+
+def depth_smoothness_residuals(uw, sigma_pm, scale=1.0):
+    """The same term as least-squares residuals: (differences of neighbouring layers) / sigma * scale."""
+    uw = np.asarray(uw, float)
+    if not sigma_pm or sigma_pm <= 0 or uw.shape[-2] < 2:
+        return np.zeros(0)
+    return (np.diff(uw, axis=-2) / float(sigma_pm) * scale).ravel()
 
 
 def a_site_species(x_block, sto_block, jj, ii, layer, config, K):
@@ -532,8 +558,9 @@ class PtychoRefiner:
             loc = ub[lo:hi, lo:hi]
             reg_u = wreg * opt.reg_uw * np.sum(((loc - nbm) / opt.sigma_uw_pm) ** 2)
             reg_t = wreg * np.sum(((tilt - tilt0) / opt.sigma_tilt_prior) ** 2)
-            f = loss + reg_u + reg_t
-            g_loc = gu[lo:hi, lo:hi] + wreg * opt.reg_uw * 2 * (loc - nbm) / opt.sigma_uw_pm ** 2
+            reg_d, g_d = depth_smoothness(loc, opt.sigma_depth_pm, wreg * opt.reg_depth)
+            f = loss + reg_u + reg_t + reg_d
+            g_loc = gu[lo:hi, lo:hi] + wreg * opt.reg_uw * 2 * (loc - nbm) / opt.sigma_uw_pm ** 2 + g_d
             g_t = gt + wreg * 2 * (tilt - tilt0) / opt.sigma_tilt_prior ** 2
             hist.append((f, loss))
             return f, np.r_[g_t * st_t, g_loc.ravel() * st_u]

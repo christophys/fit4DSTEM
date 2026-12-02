@@ -334,6 +334,15 @@ class ExperimentInterpolator:
 
 
 # ---------------------------------------------------------------------------------------------- refinement
+def depth_smoothness_residuals(uw, sigma_pm, scale=1.0):
+    """Differences of the displacements of neighbouring layers / sigma * scale (least-squares residuals of the
+    smoothness along the beam); empty for sigma <= 0 or one layer."""
+    uw = np.asarray(uw, float)
+    if not sigma_pm or sigma_pm <= 0 or uw.shape[-2] < 2:
+        return np.zeros(0)
+    return (np.diff(uw, axis=-2) / float(sigma_pm) * scale).ravel()
+
+
 @dataclass
 class RefineOptions:
     iterations: int = 3                 # least-squares iterations per column
@@ -346,6 +355,8 @@ class RefineOptions:
     refine_thickness: bool = True       # try n_layer - 1, n_layer, n_layer + 1 cells per layer
     tilt_bound: float = 1.0             # mrad around the model value
     uw_bound: float = 60.0
+    sigma_depth_pm: float = 10.0        # neighbouring layers pulled towards equal displacements (0 = off)
+    reg_depth: float = 1.0
 
 
 def _neighbour_mean(sm, j, i):
@@ -394,7 +405,8 @@ def refine_cell(sim: SupercellSimulator, sm: SampleModel, j, i, exp: ExperimentI
         uw = np.asarray(q[2:]).reshape(N, 2)
         reg = np.sqrt(opt.reg_uw) * ((uw - nbm) / opt.sigma_uw_pm).ravel() * np.sqrt(len(r) / 100.0)
         tp = (np.asarray(q[:2]) - tilt0) / opt.sigma_tilt_prior * np.sqrt(len(r) / 100.0)
-        return np.concatenate([r, reg, tp])
+        dz = depth_smoothness_residuals(uw, opt.sigma_depth_pm, np.sqrt(opt.reg_depth * len(r) / 100.0))
+        return np.concatenate([r, reg, tp, dz])
 
     q0 = np.r_[tilt0, sm.uw[j, i].ravel()]
     n0 = cells_per_layer(sm.t_nm[j, i], N, sim.eng.Lz)
