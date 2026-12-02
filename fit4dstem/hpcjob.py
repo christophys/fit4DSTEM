@@ -598,6 +598,12 @@ def report(cfg, epoch, log=print):
             chi_map[r["j"], c] = r["loss"] / r["npx"]
     tot = sum(r["loss"] for r in rows) / max(sum(r["npx"] for r in rows), 1)
     med = float(np.nanmedian([r["loss"] / r["npx"] for r in rows])) if rows else float("nan")
+    # the same normalization for all epochs: chi2 of a segment (its patterns summed) / number of its patterns
+    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] != "finest" else None
+    n_pat = [1 if pos is None else max(1, sum(len(pos.get((r["j"], c), [])) for c in r["cols"])) for r in rows]
+    per_pattern = float(sum(r["loss"] / r["npx"] for r in rows) / max(sum(n_pat), 1)) if rows else float("nan")
+    t_start = float(os.environ.get("EPOCH_START", "0") or 0)
+    seconds = time.time() - t_start if t_start > 0 else None
     visits = list(_records(cfg, epoch, 0).values()) + list(_records(cfg, epoch, 1).values())
     prev = hpc.model_path(cfg, epoch - 1) if epoch > 1 else hpc._p(cfg, cfg["model"])
     smp = hpc.load_model(prev)
@@ -612,6 +618,7 @@ def report(cfg, epoch, log=print):
     hist = json.load(open(hp)) if os.path.exists(hp) else []
     hist = [h for h in hist if h["epoch"] != epoch] + [dict(epoch=epoch, label=info["label"], kind=info["kind"],
                                                          segments=len(rows), chi2_total=tot, chi2_median=med,
+                                                         chi2_per_pattern=per_pattern, seconds=seconds,
                                                          change=ch, time=time.strftime("%Y-%m-%d %H:%M:%S"))]
     hist.sort(key=lambda h: h["epoch"])
     json.dump(hist, open(hp, "w"), indent=1)
@@ -654,14 +661,14 @@ def report(cfg, epoch, log=print):
     # convergence
     fig, ax = plt.subplots(1, 3, figsize=(16, 4.4))
     ep = [h["epoch"] for h in hist]
-    ax[0].plot(ep, [h["chi2_total"] for h in hist], "C3-o", label="all (sum χ² / pixels)")
-    ax[0].plot(ep, [h["chi2_median"] for h in hist], "C0-s", label="median")
-    for h in hist:
-        ax[0].annotate(h["label"], (h["epoch"], h["chi2_total"]), fontsize=6, rotation=60)
+    cpp = [h.get("chi2_per_pattern", np.nan) for h in hist]
+    ax[0].plot(ep, cpp, "k-o", label="χ² per pattern (all epochs normalized alike)")
+    for h, c in zip(hist, cpp):
+        ax[0].annotate(h["label"], (h["epoch"], c), fontsize=6, rotation=60)
     ax[0].set_xlabel("epoch")
-    ax[0].set_ylabel("reduced χ²")
+    ax[0].set_ylabel("χ² per pattern and detector pixel")
     ax[0].legend(fontsize=7)
-    ax[0].set_title("χ² per epoch (each level: its own data, coarse = averaged patterns)", fontsize=8)
+    ax[0].set_title("χ² per epoch (coarse epochs: segment χ² / patterns in the segment)", fontsize=8)
     for key, lab in (("uw_pm", "Ti shift (pm)"), ("thickness_nm", "thickness (nm)"), ("tilt_mrad", "tilt (mrad)"),
                      ("strain_percent", "strain (%)")):
         ax[1].plot(ep, [h["change"][key] for h in hist], "-o", ms=3, label=lab)
@@ -680,7 +687,8 @@ def report(cfg, epoch, log=print):
     plt.close(fig)
     shutil.copy(hpc.model_path(cfg, epoch), os.path.join(d, "model.npz"))
     summary = dict(epoch=epoch, label=info["label"], kind=info["kind"], level=info["level"], chi2_total=tot,
-                   chi2_median=med, change=ch, segments=len(rows), visits=len(visits))
+                   chi2_median=med, chi2_per_pattern=per_pattern, seconds=seconds, change=ch, segments=len(rows),
+                   visits=len(visits), n_epochs=len(plan(cfg, sm)), results_url=results_url(cfg))
     if os.path.exists(hpc._p(cfg, "layers.json")):
         summary["layers"] = json.load(open(hpc._p(cfg, "layers.json")))
     json.dump(summary, open(os.path.join(d, "summary.json"), "w"), indent=1)
@@ -693,6 +701,97 @@ def report(cfg, epoch, log=print):
             log(f"results not pushed to NOMAD ({e}); they are pushed with the next epoch or by "
                 f"'python -m fit4dstem.hpcjob push config.json'")
     return summary
+
+
+def results_url(cfg, epoch_dir=""):
+    """Link to the results folder of the job in the NOMAD GUI (None without NOMAD)."""
+    nm = cfg.get("nomad") or {}
+    if not nm.get("upload_id"):
+        return None
+    import urllib.parse
+    res = nm.get("results") or (nm["folder"].rstrip("/") + "/results")
+    path = res + ("/epochs/" + epoch_dir if epoch_dir else "")
+    return (nm["api"].split("/api/v1")[0].rstrip("/") + f"/gui/user/uploads/upload/id/{nm['upload_id']}/files/"
+            + urllib.parse.quote(path))
+
+
+def _hours(sec):
+    if sec is None:
+        return "?"
+    return f"{sec / 3600:.1f} h" if sec >= 3600 else f"{sec / 60:.0f} min"
+
+
+def status_lines(cfg, epoch, failed=False):
+    """Short status of the reconstruction (end of every job log: appears in the SLURM e-mail where the cluster
+    includes the last lines of the output, e.g. Slurm-Mail with includeOutputLines)."""
+    sm = hpc.load_model(hpc._p(cfg, cfg["model"]))
+    P = plan(cfg, sm)
+    n = len(P)
+    hp = hpc._p(cfg, "history.json")
+    hist = json.load(open(hp)) if os.path.exists(hp) else []
+    by = {h["epoch"]: h for h in hist}
+    info = epoch_info(cfg, sm, min(max(epoch, 1), n))
+    name = (cfg.get("slurm") or {}).get("job_name", "fit4dstem")
+    out = ["", "=" * 72, f"fit4dstem {name}: " + (f"epoch {epoch} of {n} ({info['label']}) FAILED or was stopped"
+                                                   if failed else f"epoch {epoch} of {n} ({info['label']}) done")]
+    h = by.get(epoch)
+    if h and not failed:
+        c, c1 = h.get("chi2_per_pattern"), (by.get(1) or {}).get("chi2_per_pattern")
+        cp = (by.get(epoch - 1) or {}).get("chi2_per_pattern")
+        txt = f"chi2 per pattern {c:.3f}" if c is not None else f"chi2 {h['chi2_total']:.3f}"
+        if cp is not None and c is not None:
+            txt += f" (previous epoch {cp:.3f}, {100 * (c / cp - 1):+.1f} %"
+            txt += f"; epoch 1 {c1:.3f})" if c1 is not None and epoch > 2 else ")"
+        out.append(txt)
+        chg = h.get("change") or {}
+        out.append(f"rms change: Ti {chg.get('uw_pm', 0):.1f} pm, tilt {chg.get('tilt_mrad', 0):.2f} mrad, "
+                   f"thickness {chg.get('thickness_nm', 0):.2f} nm, strain {chg.get('strain_percent', 0):.2f} %; "
+                   f"{h.get('segments', 0)} segments in {_hours(h.get('seconds'))}")
+    done = sorted(by)
+    if failed:
+        out.append(f"finished epochs: {done[-1] if done else 0} of {n}; ./submit.sh in the job folder continues "
+                   f"where it stopped")
+    if epoch < n and not failed:
+        nxt = P[epoch]
+        rate = {}                                     # seconds per segment, from the last epochs of each kind
+        for e in done:
+            hh = by[e]
+            if hh.get("seconds") and hh.get("segments"):
+                rate.setdefault(P[e - 1]["kind"], []).append(hh["seconds"] / hh["segments"])
+        anyr = [v for k in ("segments", "finest", "lines") for v in rate.get(k, [])[-3:]]
+
+        def est(p):
+            r = rate.get(p["kind"]) or rate.get("segments") or anyr
+            return float(np.mean(r[-3:])) * p["n_segments"] if r else None
+        per = est(nxt)
+        rest = sum(est(p) for p in P[epoch:]) if per else None
+        out.append(f"next: epoch {epoch + 1} ({nxt['label']}, {nxt['n_segments']} segments), about {_hours(per)}; "
+                   f"all remaining {n - epoch} epochs about {_hours(rest)}")
+    elif not failed:
+        out.append("all epochs done")
+    url = results_url(cfg)
+    if url:
+        out.append(f"results in NOMAD: {url}")
+        if h:
+            out.append("this epoch: " + results_url(cfg, "e%02d_%s" % (epoch, info["label"])))
+    out.append(f"job folder: {cfg['_dir']}")
+    out.append("=" * 72)
+    return out
+
+
+def job_name_for(cfg, epoch, failed=False):
+    """SLURM job name with the status (shown in the subject of the SLURM e-mail), e.g.
+    f4d_img21_e07of18_L6_64seg_chi13.43; starts with the job name, so ./submit.sh still recognises it."""
+    sm = hpc.load_model(hpc._p(cfg, cfg["model"]))
+    n = len(plan(cfg, sm))
+    info = epoch_info(cfg, sm, epoch)
+    hp = hpc._p(cfg, "history.json")
+    h = {x["epoch"]: x for x in (json.load(open(hp)) if os.path.exists(hp) else [])}.get(epoch)
+    base = f"{(cfg.get('slurm') or {}).get('job_name', 'f4d')}_e{epoch:02d}of{n:02d}_{info['label']}"
+    if failed:
+        return base + "_STOPPED"
+    c = (h or {}).get("chi2_per_pattern")
+    return base + (f"_chi{c:.2f}" if c is not None and np.isfinite(c) else "")
 
 
 def push_results(cfg, log=print):
@@ -779,7 +878,15 @@ mkdir -p logs models updates epochs
 {env_setup}
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 E=${{EPOCH:?set EPOCH}}
+export EPOCH_START=$(date +%s)
 echo "epoch $E on $(hostname), $SLURM_NTASKS tasks, $(date)"
+# status for the SLURM e-mail: job name (subject) and the last lines of this log (body, if the cluster adds them)
+on_error() {{
+  python -m fit4dstem.hpcjob mailinfo config.json --epoch $E --failed || true
+  scontrol update JobId=$SLURM_JOB_ID JobName="$(python -m fit4dstem.hpcjob jobname config.json --epoch $E --failed)" \
+    2>/dev/null || true
+}}
+trap on_error ERR
 if [ {tasks_per_gpu} -gt 1 ]; then
   export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_$SLURM_JOB_ID CUDA_MPS_LOG_DIRECTORY=/tmp/mps_log_$SLURM_JOB_ID
   srun --ntasks-per-node=1 --overlap bash -c 'mkdir -p $CUDA_MPS_PIPE_DIRECTORY $CUDA_MPS_LOG_DIRECTORY; nvidia-cuda-mps-control -d' || true
@@ -790,7 +897,11 @@ for PH in 0 1; do
 done
 srun python -m fit4dstem.hpcjob evaluate config.json --epoch $E
 srun -n 1 -N 1 --overlap python -m fit4dstem.hpcjob report config.json --epoch $E
-python -m fit4dstem.hpcjob status config.json
+trap - ERR
+python -m fit4dstem.hpcjob status config.json || true
+scontrol update JobId=$SLURM_JOB_ID JobName="$(python -m fit4dstem.hpcjob jobname config.json --epoch $E)" \
+  2>/dev/null || true
+python -m fit4dstem.hpcjob mailinfo config.json --epoch $E || true
 """
 
 SUBMIT_SH = """#!/bin/bash
@@ -984,7 +1095,7 @@ def run_local(cfg, tasks=1, epochs=None, log=print):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m fit4dstem.hpcjob")
-    ap.add_argument("command", choices=["plan", "next", "label", "push", "phase", "merge", "evaluate", "report", "benchmark",
+    ap.add_argument("command", choices=["plan", "next", "label", "push", "mailinfo", "jobname", "phase", "merge", "evaluate", "report", "benchmark",
                                         "run-local", "status"])
     ap.add_argument("config")
     ap.add_argument("--epoch", type=int, default=1)
@@ -992,6 +1103,7 @@ def main(argv=None):
     ap.add_argument("--tasks", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--seconds-per-visit", type=float, default=None)
+    ap.add_argument("--failed", action="store_true")
     a = ap.parse_args(argv)
     cfg = hpc.load_config(a.config)
     task, ntasks, local = hpc._slurm_ids(a)
@@ -1015,6 +1127,10 @@ def main(argv=None):
         done = set(completed_epochs(cfg))
         nxt = next((e for e in range(1, n + 1) if e not in done), n + 1)
         print(nxt, n)
+    elif a.command == "mailinfo":      # status block at the end of the job log (-> SLURM e-mail)
+        print("\n".join(status_lines(cfg, a.epoch, a.failed)), flush=True)
+    elif a.command == "jobname":
+        print(job_name_for(cfg, a.epoch, a.failed))
     elif a.command == "push":          # reports not yet in the NOMAD project (login node: has internet)
         if cfg.get("nomad"):
             push_results(cfg)
@@ -1024,8 +1140,10 @@ def main(argv=None):
     elif a.command == "status":
         hp = hpc._p(cfg, "history.json")
         for h in (json.load(open(hp)) if os.path.exists(hp) else []):
-            print(f"epoch {h['epoch']:2d} {h['label']:14s} chi2 {h['chi2_total']:.4f} (median {h['chi2_median']:.4f}) "
-                  f"{h['time']}")
+            cpp = h.get("chi2_per_pattern")
+            print(f"epoch {h['epoch']:2d} {h['label']:14s} chi2 per pattern "
+                  f"{cpp if cpp is not None else float('nan'):.4f} (segments: {h['chi2_total']:.4f}, median "
+                  f"{h['chi2_median']:.4f}) {_hours(h.get('seconds'))} {h['time']}")
     elif a.command == "phase":
         run_phase(cfg, a.epoch, a.phase, task, ntasks, local)
     elif a.command == "merge":

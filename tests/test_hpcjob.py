@@ -52,3 +52,37 @@ def test_records_replay_and_resume(tmp_path):
     assert list(recs) == ["3:4-9"]
     hj._apply(m, recs["3:4-9"])
     assert np.allclose(m.uw[3, 6], [[1, 2], [3, 4], [5, 6]]) and m.t_nm[3, 9] == 70.0
+
+
+def test_status_for_the_slurm_mail(tmp_path):
+    from fit4dstem import hpc
+    m = _model()
+    hpc.save_model(str(tmp_path / "model_e0.npz"), m)
+    cfg = dict(_dir=str(tmp_path), model="model_e0.npz", region=[5, 35, 5, 55], schedule=dict(finest_epochs=2),
+               slurm=dict(job_name="f4d_x"),
+               nomad=dict(api="https://oasis.example/nomad-oasis/api/v1", upload_id="UP", folder="hpc_jobs/f4d_x"))
+    P = hj.plan(cfg, m)
+    n = len(P)
+    hist = [dict(epoch=1, label=P[0]["label"], chi2_total=4000.0, chi2_median=3600.0, chi2_per_pattern=12.0,
+                 seconds=1800, segments=30, change=dict(uw_pm=20, tilt_mrad=1, thickness_nm=1, strain_percent=1),
+                 time="t"),
+            dict(epoch=2, label=P[1]["label"], chi2_total=2000.0, chi2_median=1800.0, chi2_per_pattern=11.4,
+                 seconds=3600, segments=60, change=dict(uw_pm=10, tilt_mrad=.5, thickness_nm=.5, strain_percent=.3),
+                 time="t")]
+    (tmp_path / "history.json").write_text(json.dumps(hist))
+    txt = "\n".join(hj.status_lines(cfg, 2))
+    assert f"epoch 2 of {n}" in txt and "chi2 per pattern 11.400 (previous epoch 12.000, -5.0 %)" in txt
+    assert "next: epoch 3" in txt and "remaining" in txt
+    assert "https://oasis.example/nomad-oasis/gui/user/uploads/upload/id/UP/files/hpc_jobs/f4d_x/results" in txt
+    name = hj.job_name_for(cfg, 2)
+    assert name == f"f4d_x_e02of{n:02d}_{P[1]['label']}_chi11.40"
+    assert hj.job_name_for(cfg, 3, failed=True).endswith("_STOPPED")
+    assert "FAILED" in "\n".join(hj.status_lines(cfg, 3, failed=True))
+    fmt = dict(job_name="f4d_x", partition="p", nodes=1, tasks_per_node=1, gpus_per_node=1, gres_type="",
+               cpus_per_task=1, mem_per_cpu="1G", time="1:00:00", account_line="", email="a@b", tasks_per_gpu=1,
+               ntasks=1, env_setup="true")
+    import subprocess
+    script = hj.EPOCH_SLURM.format(**fmt)
+    assert "scontrol update JobId=$SLURM_JOB_ID" in script and "trap on_error ERR" in script
+    assert subprocess.run(["bash", "-n"], input=script.encode()).returncode == 0
+    assert subprocess.run(["bash", "-n"], input=hj.SUBMIT_SH.format(**fmt).encode()).returncode == 0
