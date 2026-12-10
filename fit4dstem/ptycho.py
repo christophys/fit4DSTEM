@@ -378,6 +378,7 @@ class PtychoOptions:
     tilt_refine_top: int = 2            # starts refined: the current one + the best (top - 1) screened others
     tilt_switch_gain: float = 0.01      # another start must lower the misfit by this fraction to be taken
     thickness_steps: int = 2            # thickness search per visit: up to this many cells in the better direction
+    refine_tilt: bool = True            # False: tilt fixed (e.g. from the smooth spline field of the coarse stage)
     sigma_depth_pm: float = 10.0        # smoothness along the beam: neighbouring layers of a column are pulled
     reg_depth: float = 1.0              # ... towards equal displacements (weight; sigma 0 = off)
 
@@ -448,6 +449,13 @@ class PtychoRefiner:
         sm, n = self.sm, self.sim.n_sc
         jj, ii = sm.block(j, i, n)
         return jj, ii
+
+    def _select(self, red):
+        sel = np.ones(len(red.y), bool)
+        if self.opt.exclude_central:
+            i0 = int(np.nonzero((self.model.hk == 0).all(1))[0][0])
+            sel = red.geo.gi != i0
+        return sel
 
     def probe_offset(self, j, i, G=None):
         """(x, y) offset (Å, supercell frame) of the probe from the centre of column (j, i): the position of the
@@ -531,10 +539,7 @@ class PtychoRefiner:
         N = sm.n_layers
         Y, X = sm.scan_position(j, i)
         red = self.exp.reduced(Y, X)
-        sel = np.ones(len(red.y), bool)
-        if opt.exclude_central:
-            i0 = int(np.nonzero((model.hk == 0).all(1))[0][0])
-            sel = red.geo.gi != i0
+        sel = self._select(red)
         npx = int(sel.sum())
         wreg = npx / 100.0
         jj, ii = self._block(j, i)
@@ -578,7 +583,7 @@ class PtychoRefiner:
         # start values of the tilt (and the local displacements): the current ones, optionally the mirror image
         # (tilt x and u change sign together) and offsets; screened without gradients, the best refined
         starts = [("current", tilt0.copy(), uw_block)]
-        mode = str(getattr(opt, "tilt_starts", "none") or "none")
+        mode = str(getattr(opt, "tilt_starts", "none") or "none") if getattr(opt, "refine_tilt", True) else "none"
         if "mirror" in mode:
             ub_m = uw_block.copy()
             ub_m[lo:hi, lo:hi, :, 0] *= -1
@@ -613,7 +618,8 @@ class PtychoRefiner:
                 hist.append((f, loss))
                 return f, np.r_[g_t * st_t, g_loc.ravel() * st_u]
             nvar = 2 + opt.local ** 2 * N * 2
-            bounds = [(-opt.tilt_bound / st_t, opt.tilt_bound / st_t)] * 2
+            tb = opt.tilt_bound / st_t if getattr(opt, "refine_tilt", True) else 0.0
+            bounds = [(-tb, tb)] * 2
             cur = ub_s[lo:hi, lo:hi].ravel()
             bounds += [((-opt.uw_bound - c) / st_u, (opt.uw_bound - c) / st_u) for c in cur]
             res = minimize(fun, np.zeros(nvar), jac=True, method="L-BFGS-B", bounds=bounds,

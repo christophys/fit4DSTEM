@@ -12,6 +12,9 @@ Schedule (one epoch = one sweep = one SLURM job, chained by dependencies):
 * epochs 2, 3, ...: level L: every line split into 2^L segments of contiguous columns; each segment starts from the
   values of its parent segment and is refined independently (parameters tied over the segment's columns, gradients
   summed over them), against the average pattern of its probe positions;
+* schedule modes "direct" / "spline" replace epochs 1, 2, ... by a single start epoch (line segments -> thickness,
+  gradient tilt, perfect crystal); "spline" then runs spline_epochs epochs in which Ti displacements and tilt are
+  cubic B-splines on coarse control grids (splinefit; tilt variations below tilt_length_nm penalized);
 * finest epochs (finest_epochs of them): one pattern per unit-cell column (interpolated bilinearly from the 4
   nearest probe positions), the displacements of the 3 x 3 columns around each probe refined
   (ptycho.PtychoRefiner.refine).
@@ -84,12 +87,15 @@ def segments(lines, level):
 
 
 def plan(cfg, sm):
-    """Epoch list: dict(epoch, level, kind in {"lines", "segments", "finest"}, label, n_segments).
+    """Epoch list: dict(epoch, level, kind in {"lines", "segments", "spline", "finest"}, label, n_segments).
 
     schedule mode "direct" (default of new jobs): one start epoch of line fits (each line in 2**start_level
     segments) that only provides the start values -- thickness (smoothed segment values) and the tilt (a
     gradient fitted to the segments) for every column, SrTiO3 / BaTiO3 from the Z contrast, Ti displacements
-    zero -- then all epochs on the finest grid.  Mode "coarse_to_fine": lines, halves, quarters, ... then finest."""
+    zero -- then all epochs on the finest grid.  Mode "spline": the same start epoch, then spline_epochs epochs
+    that fit Ti displacements and tilt as cubic B-splines on a coarse grid of control points (splinefit), then
+    the finest epochs (unit-cell Ti displacements and strain, tilt fixed unless final_refine_tilt).
+    Mode "coarse_to_fine": lines, halves, quarters, ... then finest."""
     lines = lines_in(sm, cfg["region"])
     n_max = max(len(v) for v in lines.values())
     sch = cfg["schedule"]
@@ -97,12 +103,22 @@ def plan(cfg, sm):
     e = 1
     level = 0
     nfin = sum(len(v) for v in lines.values())
-    if sch.get("mode", "coarse_to_fine") == "direct":
+    if sch.get("mode", "coarse_to_fine") in ("direct", "spline"):
         lev = int(sch.get("start_level", 2))
         out.append(dict(epoch=1, level=lev, kind="lines", label=f"S{2 ** lev}seg_start",
                         n_segments=len(segments(lines, lev))))
+        e = 2
+        if sch.get("mode") == "spline":
+            st = max(1, int(sch.get("spline_stride", 2)))
+            nsp = sum(1 for j, v in lines.items() for i in v if j % st == 0 and i % st == 0)
+            for k in range(int(sch.get("spline_epochs", 4))):
+                hy, hx = spline_spacing(sch, k)
+                out.append(dict(epoch=e, level=99, kind="spline", label=f"B{k + 1}_spline{hy:g}x{hx:g}",
+                                n_segments=nsp, spline_index=k))
+                e += 1
         for k in range(int(sch.get("finest_epochs", 10))):
-            out.append(dict(epoch=2 + k, level=99, kind="finest", label=f"F{k + 1}_columns", n_segments=nfin))
+            out.append(dict(epoch=e, level=99, kind="finest", label=f"F{k + 1}_columns", n_segments=nfin))
+            e += 1
         return out
     while math.ceil(n_max / 2 ** level) > int(sch.get("finest_segment", 1)):
         kind = "lines" if level == 0 else "segments"
@@ -115,6 +131,55 @@ def plan(cfg, sm):
         out.append(dict(epoch=e, level=level, kind="finest", label=f"F{k + 1}_columns", n_segments=nfin))
         e += 1
     return out
+
+
+def spline_spacing(sch, k):
+    """Control-point spacing (growth j, along the layers i) in unit cells of spline epoch k: from
+    spline_spacings (list, one entry per epoch, last repeated) or spline_spacing_cells."""
+    lst = sch.get("spline_spacings")
+    if lst:
+        v = lst[min(k, len(lst) - 1)]
+    else:
+        v = sch.get("spline_spacing_cells", (3.0, 4.0))
+    v = (v, v) if np.isscalar(v) else v
+    return float(v[0]), float(v[1])
+
+
+def spline_options(cfg, k=0):
+    from . import splinefit as sf
+    sch = cfg["schedule"]
+    return sf.SplineOptions(spacing_cells=spline_spacing(sch, k), depth_knots=int(sch.get("spline_depth_knots", 0)),
+                            tilt_length_nm=float(sch.get("tilt_length_nm", 7.0)),
+                            tilt_sigma_mrad=float(sch.get("tilt_sigma_mrad", 0.2)),
+                            tilt_spacing_frac=float(sch.get("tilt_spacing_frac", 0.25)),
+                            roughness_pm=float(sch.get("spline_roughness_pm", 0.0)),
+                            iterations=int(sch.get("spline_iterations", 6)),
+                            sample_stride=int(sch.get("spline_stride", 2)),
+                            tile_knots=int(sch.get("spline_tile_knots", 2)),
+                            refine_tilt=bool(sch.get("spline_refine_tilt", True)))
+
+
+def _spline_path(cfg, epoch, phase=None):
+    return hpc._p(cfg, f"models/spline_e{epoch}" + ("" if phase is None else f"_p{phase}") + ".npz")
+
+
+def spline_model(cfg, sm, epoch, phase):
+    """Spline state at the start of a phase: phase 1 continues phase 0; phase 0 continues the previous spline
+    epoch if it has the same control grid, otherwise the control points are least-squares fitted to the current
+    model (Ti displacements and tilt) -- e.g. after the start epoch (perfect crystal, gradient tilt) or when the
+    spacing changes between epochs (multilevel)."""
+    from . import splinefit as sf
+    info = epoch_info(cfg, sm, epoch)
+    a_nm = float(getattr(sm, "a_nm", 0.4) or 0.4)
+    sp = sf.SplineModel(sm.shape, sm.n_layers, a_nm, spline_options(cfg, info.get("spline_index", 0)))
+    src = _spline_path(cfg, epoch, 0) if phase == 1 else _spline_path(cfg, epoch - 1)
+    if os.path.exists(src):
+        with np.load(src) as d:
+            if d["C"].shape == sp.C.shape and d["T"].shape == sp.T.shape:
+                sp.C, sp.T = np.array(d["C"]), np.array(d["T"])
+                return sp
+    sp.fit(uw=np.asarray(sm.uw, float), tilt=np.asarray(sm.tilt, float))
+    return sp
 
 
 def epoch_info(cfg, sm, epoch):
@@ -424,6 +489,8 @@ def _records(cfg, epoch, phase):
 
 def _apply(sm, r, sigma_tilt_cells=1.5):
     """Apply a segment record to the model (replay)."""
+    if r["kind"] == "spline":
+        return
     if r["kind"] == "finest":
         j, i = r["j"], r["cols"][0]
         for (a, b), uw in zip(r["local"], r["local_uw"]):
@@ -448,6 +515,10 @@ def run_phase(cfg, epoch, phase, task, ntasks, local=0, log=print):
     records of the phase and skips the segments already done."""
     sm, ref = _setup(cfg, _input(cfg, epoch, phase), local)
     info = epoch_info(cfg, sm, epoch)
+    if info["kind"] == "spline":
+        return run_spline_phase(cfg, sm, ref, info, epoch, phase, task, ntasks, log)
+    if info["kind"] == "finest" and cfg["schedule"].get("mode") == "spline":
+        ref.opt.refine_tilt = bool(cfg["schedule"].get("final_refine_tilt", False))
     lines = lines_in(sm, cfg["region"])
     segs = segments(lines, info["level"])
     td = _tiles(cfg, segs)
@@ -455,7 +526,7 @@ def run_phase(cfg, epoch, phase, task, ntasks, local=0, log=print):
     done = _records(cfg, epoch, phase)
     for r in done.values():
         _apply(sm, r, ref.opt.sigma_tilt_cells)
-    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] != "finest" else None
+    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] not in ("finest", "spline") else None
     sch = cfg["schedule"]
     os.makedirs(hpc._p(cfg, "updates"), exist_ok=True)
     rec_file = hpc._p(cfg, f"updates/e{epoch}_p{phase}_t{task}_{os.environ.get('SLURM_JOB_ID', 'local')}.jsonl")
@@ -506,6 +577,42 @@ def run_phase(cfg, epoch, phase, task, ntasks, local=0, log=print):
                     f"{cols[0]}-{cols[-1]}: chi2 {rec['chi2_start']:.3f} -> {rec['chi2']:.3f} "
                     f"({(time.time() - t0) / n_new:.1f} s per segment)")
     log(f"[task {task}] epoch {epoch} phase {phase}: {n_new} segments refined, {len(done)} were done before")
+
+
+def run_spline_phase(cfg, sm, ref, info, epoch, phase, task, ntasks, log=print):
+    """One phase of a spline epoch: the tiles of control points of this phase's checkerboard colour, each fitted
+    to the sampled columns it covers (splinefit.refine_tile); records as in run_phase (restartable)."""
+    from . import splinefit as sf
+    sp = spline_model(cfg, sm, epoch, phase)
+    lines = lines_in(sm, cfg["region"])
+    cells = [(j, i) for j, v in lines.items() for i in v]
+    tiles = sp.tiles(cells)
+    td = {k: [(None, t["cells"])] for k, t in tiles.items()}
+    mine = _mine(td, phase, task, ntasks)
+    done = _records(cfg, epoch, phase)
+    for r in done.values():
+        sf.apply(sp, r)
+    os.makedirs(hpc._p(cfg, "updates"), exist_ok=True)
+    rec_file = hpc._p(cfg, f"updates/e{epoch}_p{phase}_t{task}_{os.environ.get('SLURM_JOB_ID', 'local')}.jsonl")
+    n_new, t0 = 0, time.time()
+    with open(rec_file, "a") as out:
+        for k in mine:
+            key = f"tile{k[0]}:{k[1]}"
+            if key in done:
+                continue
+            rr = sf.refine_tile(ref, sp, tiles[k])
+            if rr is None:
+                continue
+            cs = tiles[k]["cells"]
+            rec = dict(key=key, kind="spline", j=int(cs[0][0]), cols=[int(c[1]) for c in cs[:1]],
+                       tile=list(k), **{a: _js(b) for a, b in rr.items()})
+            out.write(json.dumps(rec) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+            n_new += 1
+            log(f"[task {task}] epoch {epoch} ({info['label']}) phase {phase} tile {k}: {rr['columns']} columns, "
+                f"chi2 {rr['chi2_start']:.3f} -> {rr['chi2']:.3f} ({(time.time() - t0) / n_new:.1f} s per tile)")
+    log(f"[task {task}] epoch {epoch} phase {phase}: {n_new} spline tiles refined, {len(done)} were done before")
 
 
 def _local_cols(sm, ref, j, i):
@@ -579,6 +686,16 @@ def merge(cfg, epoch, phase, log=print):
     for r in recs.values():
         _apply(sm, r, sig)
     info = epoch_info(cfg, sm, epoch)
+    if info["kind"] == "spline":
+        from . import splinefit as sf
+        sp = spline_model(cfg, sm, epoch, phase)
+        for r in recs.values():
+            sf.apply(sp, r)
+        os.makedirs(hpc._p(cfg, "models"), exist_ok=True)
+        sp.save(_spline_path(cfg, epoch, phase))
+        if phase == 1:
+            sp.save(_spline_path(cfg, epoch))
+        sf.to_model(sp, sm)
     if info["kind"] == "lines" and phase == 1 and cfg["schedule"].get("classify", "z_contrast") == "z_contrast":
         rows = list(_records(cfg, epoch, 0).values()) + list(recs.values())
         vote = {r["j"]: r["chi2_bto"] - r["chi2_sto"] for r in rows if "chi2_bto" in r}
@@ -609,11 +726,11 @@ def run_evaluate(cfg, epoch, task, ntasks, local=0):
     info = epoch_info(cfg, sm, epoch)
     lines = lines_in(sm, cfg["region"])
     segs = segments(lines, info["level"])[task::ntasks]
-    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] != "finest" else None
+    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] not in ("finest", "spline") else None
     out = []
     for (j, cols) in segs:
         i_c = cols[len(cols) // 2]
-        if info["kind"] == "finest":
+        if info["kind"] in ("finest", "spline"):
             Y, X = sm.scan_position(j, i_c)
             red = ref.exp.reduced(Y, X)
         else:
@@ -627,8 +744,9 @@ def run_evaluate(cfg, epoch, task, ntasks, local=0):
             sel = red.geo.gi != i0
         jj, ii = sm.block(j, i_c, ref.sim.n_sc)
         nc = max(sm.n_layers, int(round(sm.t_nm[j, i_c] * 10 / ref.sim.Lz)))
+        per_col = info["kind"] in ("finest", "spline")
         loss = ref.evaluate(j, i_c, red, sel, sm.tilt[j, i_c], sm.uw[np.ix_(jj, ii)], sm.strain[np.ix_(jj, ii)], nc,
-                            grad=False, offset=ref.probe_offset(j, i_c) if info["kind"] == "finest" else None)[0]
+                            grad=False, offset=ref.probe_offset(j, i_c) if per_col else None)[0]
         out.append(dict(j=j, cols=list(cols), loss=float(loss), npx=int(sel.sum())))
     os.makedirs(hpc._p(cfg, "updates"), exist_ok=True)
     with open(hpc._p(cfg, f"updates/eval_e{epoch}_t{task}.json"), "w") as f:
@@ -660,7 +778,7 @@ def report(cfg, epoch, log=print):
     tot = sum(r["loss"] for r in rows) / max(sum(r["npx"] for r in rows), 1)
     med = float(np.nanmedian([r["loss"] / r["npx"] for r in rows])) if rows else float("nan")
     # the same normalization for all epochs: chi2 of a segment (its patterns summed) / number of its patterns
-    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] != "finest" else None
+    pos = positions_of_columns(sm, cfg["region"]) if info["kind"] not in ("finest", "spline") else None
     n_pat = [1 if pos is None else max(1, sum(len(pos.get((r["j"], c), [])) for c in r["cols"])) for r in rows]
     per_pattern = float(sum(r["loss"] / r["npx"] for r in rows) / max(sum(n_pat), 1)) if rows else float("nan")
     t_start = float(os.environ.get("EPOCH_START", "0") or 0)
@@ -819,7 +937,7 @@ def status_lines(cfg, epoch, failed=False):
             hh = by[e]
             if hh.get("seconds") and hh.get("segments"):
                 rate.setdefault(P[e - 1]["kind"], []).append(hh["seconds"] / hh["segments"])
-        anyr = [v for k in ("segments", "finest", "lines") for v in rate.get(k, [])[-3:]]
+        anyr = [v for k in ("segments", "finest", "spline", "lines") for v in rate.get(k, [])[-3:]]
 
         def est(p):
             r = rate.get(p["kind"]) or rate.get("segments") or anyr

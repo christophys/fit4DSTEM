@@ -1,4 +1,5 @@
 import json
+import os
 
 import numpy as np
 
@@ -144,3 +145,44 @@ def test_experiment_nearest_frame():
         assert np.isclose(got[-1], 0.5 * 36 + 0.5 * 46) and ei.offset(3.5, 6.0) == (0.0, 0.0)
     finally:
         fm.reduce_frame = orig
+
+
+def test_spline_plan_state_and_merge(tmp_path):
+    from fit4dstem import hpc, splinefit as sf
+    m = _model()
+    region = (5, 35, 5, 55)
+    sch = dict(mode="spline", start_level=2, spline_epochs=2, finest_epochs=2, spline_spacings=[[3, 4], [2, 2]],
+               tilt_length_nm=7.0)
+    cfg = dict(region=region, schedule=sch, simulator=dict(materials=["BaTiO3", "SrTiO3"]), options={},
+               model="model.npz")
+    cfg["_dir"] = str(tmp_path)
+    P = hj.plan(cfg, m)
+    assert [p["kind"] for p in P] == ["lines", "spline", "spline", "finest", "finest"]
+    assert P[1]["label"] == "B1_spline3x4" and P[2]["label"] == "B2_spline2x2"
+    # first spline epoch: control points fitted to the start model (zero displacements, gradient tilt)
+    m.uw[:] = 0.0
+    J, I = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+    m.tilt = np.stack([0.02 * J + 1.0, -0.03 * I], -1)
+    sp = hj.spline_model(cfg, m, 2, 0)
+    assert np.allclose(sp.tilt(), m.tilt, atol=1e-6) and np.allclose(sp.uw(), 0)
+    # a tile record moves the displacement field; merge writes the spline state and the evaluated model
+    os.makedirs(tmp_path / "models", exist_ok=True)
+    os.makedirs(tmp_path / "updates", exist_ok=True)
+    hpc.save_model(hpc.model_path(cfg, 1), m)
+    t = next(iter(sp.tiles([(j, i) for j in range(m.shape[0]) for i in range(m.shape[1])]).values()))
+    Ci = np.array(t["C_idx"])
+    rec = dict(key="tile0:0", kind="spline", j=0, cols=[0], C_idx=Ci.tolist(),
+               C=np.full((len(Ci), sp.C.shape[2], 2), 5.0).tolist(), T_idx=[], T=[], chi2=1.0, chi2_start=2.0)
+    with open(tmp_path / "updates" / "e2_p0_t0_local.jsonl", "w") as f:
+        f.write(json.dumps(rec) + "\n")
+    hj.merge(cfg, 2, 0, log=lambda s: None)
+    hj.merge(cfg, 2, 1, log=lambda s: None)
+    m2 = hpc.load_model(hpc.model_path(cfg, 2))
+    assert np.abs(m2.uw).max() > 1.0 and np.allclose(m2.tilt, m.tilt, atol=1e-6)
+    assert os.path.exists(tmp_path / "models" / "spline_e2.npz")
+    sp2 = hj.spline_model(cfg, m2, 2, 1)
+    assert np.allclose(sp2.uw(), m2.uw)
+    # epoch 3 has a different spacing: refitted to the model of epoch 2
+    sp3 = hj.spline_model(cfg, m2, 3, 0)
+    assert sp3.C.shape != sp2.C.shape and isinstance(sp3, sf.SplineModel)
+    assert np.sqrt(np.mean((sp3.uw() - m2.uw) ** 2)) < 0.2 * np.sqrt(np.mean(m2.uw ** 2))

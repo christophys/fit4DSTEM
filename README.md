@@ -298,6 +298,45 @@ interpolation of the 4 frames around the column (less noise, blurred by up to ha
 a 10 % lower χ² with practically the same parameters (tilt within 0.06 mrad, Ti displacements within 3 pm rms);
 default: interpolate.
 
+### Spline schedule: coarse control grid first (`fit4dstem.splinefit`)
+
+Schedule mode `spline` (dashboard default) keeps the start epoch of the direct schedule (perfect crystal,
+thickness per column and a gradient tilt from line segments), then runs `spline_epochs` epochs in which the Ti
+displacements are **not** free per unit cell but a tensor-product cubic B-spline in (line, column, depth slab):
+
+    uw[j, i, L] = Σ Bj[j, a] · Bi[i, b] · Dz[L, c] · C[a, b, c]
+
+with uniform control spacings `spline_spacing_cells` (default 3 cells across the layers, 4 along them) and
+`spline_depth_knots` values along the beam (0 = one per slab; fewer → natural cubic spline in depth). The
+spacing is chosen so that the polar vortices of Hevelke et al. (Nat. Commun. 17, 9648 (2026), same sample
+family: (4.8 nm BaTiO3 / 2.0 nm SrTiO3)×10, vortex period 6.5–7 nm along the layers, vortices ≈ 3.5 nm, 12 u.c.
+BaTiO3) remain representable: a 3.5 nm vortex spans ≈ 2–3 control intervals in both directions (unit test:
+a synthetic vortex field is reproduced to < 1.5 pm rms; with twice the spacing the error is > 4× larger).
+The neighbouring-slab smoothness (σ 10 pm) is applied as before. The tilt is a 2D cubic B-spline with spacing
+`tilt_spacing_frac × tilt_length_nm` and a **high-pass penalty**: Σ |t − G∗t|² / σ², G a Gaussian low-pass
+(σ_G = L/4) on the tilt control grid, so tilt variations on length scales below `tilt_length_nm` (default
+7 nm, the vortex period; dashboard *tilt length*) cost (`tilt_sigma_mrad`, default 0.2 mrad). This breaks the
+tilt-x / u compensation found in the single-pattern fits (mirror minima at ±6 mrad): a vortex can no longer
+be imitated by a tilt pattern of the same period.
+
+Each visit fits the control points of a tile (2 × 2 control intervals, checkerboard of two phases as before)
+to every `spline_stride`-th column of every `spline_stride`-th line it covers, with L-BFGS on the control
+values; the gradient comes from the adjoint gradients of the supercell model by the chain rule
+(∂χ²/∂C = Σ Bj Bi Dz ∂χ²/∂uw). The spline state is stored as `models/spline_e<E>.npz`; the model files
+contain the evaluated fields. A list `spline_spacings` (one spacing per spline epoch) gives a multilevel
+schedule; when the spacing changes, the new control points are least-squares fitted to the current field.
+The final epochs (`finest_epochs`) refine Ti displacements and strain per unit cell starting from the spline
+values, with the tilt kept fixed (`final_refine_tilt` = False, no tilt starts needed).
+
+Literature behind the procedure: free-form deformations with cubic B-spline control grids and a
+coarse-to-fine control-point hierarchy (Rueckert et al., IEEE TMI 18, 712 (1999); Schnabel et al., MICCAI
+2001; multilevel B-splines: Lee, Wolberg & Shin, IEEE TVCG 3, 228 (1997)) -- the control spacing sets the
+smallest resolvable feature and acts as an implicit regularizer, refinement to the next level is done by
+re-fitting the finer grid to the current field; multigrid / multilevel solvers for ptychography (Fung et al.,
+arXiv:1810.05628; MAGPIE, arXiv:2504.10118) -- solve coarse first, then use the result as the start of the fine
+problem, which converges faster and avoids local minima; regularized optimization for ptychography (ROP,
+arXiv:2005.01530) -- explicit priors to separate parameters the data cannot distinguish.
+
 ### GPU cluster via NOMAD (tab 5, `fit4dstem.nomad_hpc`)
 
 1. Open the data set from a NOMAD upload (tab 1), calibrate it (tab 2: lattice, background, full pass) and load the
