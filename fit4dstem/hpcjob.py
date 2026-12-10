@@ -110,9 +110,13 @@ def plan(cfg, sm):
         e = 2
         if sch.get("mode") == "spline":
             st = max(1, int(sch.get("spline_stride", 2)))
-            nsp = sum(1 for j, v in lines.items() for i in v if j % st == 0 and i % st == 0)
+            dens = float(sch.get("spline_density", 3.0))
             for k in range(int(sch.get("spline_epochs", 4))):
                 hy, hx = spline_spacing(sch, k)
+                if dens > 0:              # random patterns: dens per control point, at most one per cell
+                    nsp = int(round(nfin * min(1.0, dens / (max(hy, 1.0) * max(hx, 1.0)))))
+                else:
+                    nsp = sum(1 for j, v in lines.items() for i in v if j % st == 0 and i % st == 0)
                 out.append(dict(epoch=e, level=99, kind="spline", label=f"B{k + 1}_spline{hy:g}x{hx:g}",
                                 n_segments=nsp, spline_index=k))
                 e += 1
@@ -155,6 +159,7 @@ def spline_options(cfg, k=0):
                             roughness_pm=float(sch.get("spline_roughness_pm", 0.0)),
                             iterations=int(sch.get("spline_iterations", 6)),
                             sample_stride=int(sch.get("spline_stride", 2)),
+                            sample_density=float(sch.get("spline_density", 3.0)),
                             tile_knots=int(sch.get("spline_tile_knots", 2)),
                             refine_tilt=bool(sch.get("spline_refine_tilt", True)))
 
@@ -595,11 +600,13 @@ def run_spline_phase(cfg, sm, ref, info, epoch, phase, task, ntasks, log=print):
     os.makedirs(hpc._p(cfg, "updates"), exist_ok=True)
     rec_file = hpc._p(cfg, f"updates/e{epoch}_p{phase}_t{task}_{os.environ.get('SLURM_JOB_ID', 'local')}.jsonl")
     n_new, t0 = 0, time.time()
+    sch_seed = cfg["schedule"].get("spline_seed", 0)
     with open(rec_file, "a") as out:
         for k in mine:
             key = f"tile{k[0]}:{k[1]}"
             if key in done:
                 continue
+            sp.opt.seed = (epoch * 1000003 + k[0] * 7919 + k[1] * 104729 + int(sch_seed)) & 0x7FFFFFFF
             rr = sf.refine_tile(ref, sp, tiles[k])
             if rr is None:
                 continue

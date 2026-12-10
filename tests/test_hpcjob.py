@@ -159,6 +159,8 @@ def test_spline_plan_state_and_merge(tmp_path):
     P = hj.plan(cfg, m)
     assert [p["kind"] for p in P] == ["lines", "spline", "spline", "finest", "finest"]
     assert P[1]["label"] == "B1_spline3x4" and P[2]["label"] == "B2_spline2x2"
+    nfin = P[-1]["n_segments"]
+    assert P[1]["n_segments"] == round(nfin / 4) and P[2]["n_segments"] == round(nfin * 0.75)
     # first spline epoch: control points fitted to the start model (zero displacements, gradient tilt)
     m.uw[:] = 0.0
     J, I = np.mgrid[0:m.shape[0], 0:m.shape[1]]

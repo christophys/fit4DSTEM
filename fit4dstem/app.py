@@ -2846,7 +2846,9 @@ class App:
                                  "(6.5–7 nm)")
         self.w_g_spl_dk = it(0, 0, 16, "control values along the beam", tip="0: one per depth layer")
         self.w_g_spl_it = it(6, 1, 50, "iterations per tile")
-        self.w_g_spl_st = it(2, 1, 8, "column sampling (every n-th)")
+        self.w_g_spl_st = fl(3.0, "patterns per control point",
+                             tip="random patterns per visit, new draw every epoch; density = this × the control-"
+                                 "point density, at most one per unit cell")
         self.w_g_tlen = fl(7.0, "tilt length (nm)", tip="tilt variations on shorter length scales are penalized "
                                                          "(default: the vortex period of Hevelke et al., ≈ 7 nm)")
         self.w_g_tsig = fl(0.2, "σ short-scale tilt (mrad)", tip="tolerance of the high-pass part of the tilt; "
@@ -3011,10 +3013,10 @@ class App:
             self.w_g_info.value = ""
 
     def _g_spline_days(self, n_cols, spv, gpus):
-        """Spline epochs: every n-th column of every n-th line, each evaluation with gradients ≈ one column visit
-        per L-BFGS iteration of its tile."""
-        st = max(1, int(self.w_g_spl_st.value))
-        return int(self.w_g_spl_ep.value) * n_cols / st ** 2 * spv / gpus / 3600 / 24
+        """Spline epochs: random patterns (density × control-point density), each ≈ one column visit."""
+        frac = min(1.0, float(self.w_g_spl_st.value or 0) / max(1.0, float(self.w_g_spl_hy.value) *
+                                                                  float(self.w_g_spl_hx.value)))
+        return int(self.w_g_spl_ep.value) * n_cols * frac * spv / gpus / 3600 / 24
 
     def _g_data_location(self):
         """(url, upload_id, path) of the data set in NOMAD, or None."""
@@ -3145,7 +3147,7 @@ class App:
                        spline_epochs=int(self.w_g_spl_ep.value),
                        spline_spacing_cells=[float(self.w_g_spl_hy.value), float(self.w_g_spl_hx.value)],
                        spline_depth_knots=int(self.w_g_spl_dk.value), spline_iterations=int(self.w_g_spl_it.value),
-                       spline_stride=int(self.w_g_spl_st.value), tilt_length_nm=float(self.w_g_tlen.value),
+                       spline_density=float(self.w_g_spl_st.value), tilt_length_nm=float(self.w_g_tlen.value),
                        tilt_sigma_mrad=float(self.w_g_tsig.value), final_refine_tilt=bool(self.w_g_ftilt.value))
             sl = self._g_slurm()
             name = sl["job_name"]

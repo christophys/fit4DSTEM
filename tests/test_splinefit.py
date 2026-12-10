@@ -115,3 +115,13 @@ def test_refine_tile_reduces_misfit():
     assert out["chi2"] < 0.5 * out["chi2_start"], out
     sf.to_model(sp, sm)
     assert sm.uw.shape == (J, I, N, 2) and sm.tilt.shape == (J, I, 2)
+
+
+def test_random_pattern_selection():
+    sp = _sp(J=40, I=40, spacing_cells=(3.0, 4.0), sample_density=3.0)
+    cells = [(j, i) for j in range(24) for i in range(24)]
+    a, b = sf.sample_columns(sp, cells, seed=1), sf.sample_columns(sp, cells, seed=2)
+    assert len(a) == len(b) == round(576 * 3 / 12) and len(set(a)) == len(a) and set(a) != set(b)
+    assert sf.sample_columns(sp, cells, seed=1) == a                       # reproducible (restarts)
+    fine = _sp(J=40, I=40, spacing_cells=(1.0, 1.0), sample_density=3.0)
+    assert len(sf.sample_columns(fine, cells, seed=1)) == 576               # never denser than the unit cells

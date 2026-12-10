@@ -75,7 +75,10 @@ class SplineOptions:
     tilt_spacing_frac: float = 0.25       # tilt control-point spacing = this x tilt_length_nm
     roughness_pm: float = 0.0             # optional second-difference prior of the displacement control points
     iterations: int = 6                   # L-BFGS iterations per tile visit
-    sample_stride: int = 2                # columns used per tile: every n-th line and column
+    sample_density: float = 3.0           # patterns per displacement control point, drawn at random per visit
+    #                                       (at most one per unit cell); 0: every sample_stride-th line / column
+    sample_stride: int = 2
+    seed: int = 0                         # random selection: different for every epoch and tile
     tile_knots: int = 2                   # tile = tile_knots x tile_knots displacement control cells
     refine_tilt: bool = True
 
@@ -196,6 +199,25 @@ class SplineModel:
             self.C, self.T = np.array(d["C"]), np.array(d["T"])
 
 
+def sample_columns(sp: SplineModel, cells, seed=0):
+    """Columns (probe positions) a tile visit fits: with sample_density > 0 a random subset whose density is
+    sample_density x the density of displacement control points (1 / (h_j h_i) per cell), at most every cell --
+    a new draw for every seed (epoch, tile), so that successive epochs see different patterns (stochastic
+    subsampling against local minima, and faster); otherwise every sample_stride-th line and column."""
+    o = sp.opt
+    cells = [tuple(c) for c in cells]
+    if not cells:
+        return []
+    if o.sample_density and o.sample_density > 0:
+        n = int(round(len(cells) * min(1.0, o.sample_density / (sp.h[0] * sp.h[1]))))
+        n = max(1, min(len(cells), n))
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+        idx = np.sort(rng.choice(len(cells), n, replace=False))
+        return [cells[k] for k in idx]
+    st = max(1, int(o.sample_stride))
+    return [c for c in cells if c[0] % st == 0 and c[1] % st == 0] or cells[:1]
+
+
 def refine_tile(ref, sp: SplineModel, tile, log=None, write=True):
     """Fit the control points of one tile (displacements of its C_idx, tilt of its T_idx; all others fixed) to the
     sampled columns of the tile with L-BFGS and adjoint gradients.  Thickness and strain: from ref.sm.
@@ -206,8 +228,7 @@ def refine_tile(ref, sp: SplineModel, tile, log=None, write=True):
     sm, sim, opt_p = ref.sm, ref.sim, ref.opt
     o = sp.opt
     n = sim.n_sc
-    st = max(1, int(o.sample_stride))
-    cols = [c for c in tile["cells"] if c[0] % st == 0 and c[1] % st == 0] or tile["cells"][:1]
+    cols = sample_columns(sp, tile["cells"], o.seed)
     Ci = np.array(tile["C_idx"], int).reshape(-1, 2)
     Ti_ = np.array(tile["T_idx"], int).reshape(-1, 2) if o.refine_tilt else np.zeros((0, 2), int)
     data = []

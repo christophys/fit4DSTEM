@@ -320,8 +320,12 @@ tilt-x / u compensation found in the single-pattern fits (mirror minima at ±6 m
 be imitated by a tilt pattern of the same period.
 
 Each visit fits the control points of a tile (2 × 2 control intervals, checkerboard of two phases as before)
-to every `spline_stride`-th column of every `spline_stride`-th line it covers, with L-BFGS on the control
-values; the gradient comes from the adjoint gradients of the supercell model by the chain rule
+to a **random subset of patterns**: `spline_density` (default 3) patterns per displacement control point, i.e.
+a density of 3 / (h_j · h_i) per unit cell (25 % of the columns for 3 × 4 cells), never more than one per
+cell; the draw is new for every epoch and tile (seeded by epoch and tile, reproducible on restart) -- a
+stochastic subsampling that speeds up the coarse stage and varies the misfit landscape between epochs, which
+helps to leave local minima (`spline_density` 0: every `spline_stride`-th line and column instead). L-BFGS on the
+control values; the gradient comes from the adjoint gradients of the supercell model by the chain rule
 (∂χ²/∂C = Σ Bj Bi Dz ∂χ²/∂uw). The spline state is stored as `models/spline_e<E>.npz`; the model files
 contain the evaluated fields. A list `spline_spacings` (one spacing per spline epoch) gives a multilevel
 schedule; when the spacing changes, the new control points are least-squares fitted to the current field.
