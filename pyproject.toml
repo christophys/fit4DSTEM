@@ -35,7 +35,7 @@ nomad = ["solara==1.58.2", "solara-assets==1.58.2", "httpx", "websockets", "pynx
 notebooks = ["jupyter", "voila", "nbformat"]
 gpu = ["cupy-cuda12x"]
 # Bloch-wave monotonicity analysis (fit4dstem.monotonic)
-bloch = ["abtem>=1.0.11"]
+bloch = ["abtem>=1.0.11; python_version >= '3.11'"]  # abTEM needs Python >= 3.11
 dev = ["pytest"]
 
 [project.urls]
