@@ -84,13 +84,26 @@ def segments(lines, level):
 
 
 def plan(cfg, sm):
-    """Epoch list: dict(epoch, level, kind in {"lines", "segments", "finest"}, label, n_segments)."""
+    """Epoch list: dict(epoch, level, kind in {"lines", "segments", "finest"}, label, n_segments).
+
+    schedule mode "direct" (default of new jobs): one start epoch of line fits (each line in 2**start_level
+    segments) that only provides the start values -- thickness (smoothed segment values) and the tilt (a
+    gradient fitted to the segments) for every column, SrTiO3 / BaTiO3 from the Z contrast, Ti displacements
+    zero -- then all epochs on the finest grid.  Mode "coarse_to_fine": lines, halves, quarters, ... then finest."""
     lines = lines_in(sm, cfg["region"])
     n_max = max(len(v) for v in lines.values())
     sch = cfg["schedule"]
     out = []
     e = 1
     level = 0
+    nfin = sum(len(v) for v in lines.values())
+    if sch.get("mode", "coarse_to_fine") == "direct":
+        lev = int(sch.get("start_level", 2))
+        out.append(dict(epoch=1, level=lev, kind="lines", label=f"S{2 ** lev}seg_start",
+                        n_segments=len(segments(lines, lev))))
+        for k in range(int(sch.get("finest_epochs", 10))):
+            out.append(dict(epoch=2 + k, level=99, kind="finest", label=f"F{k + 1}_columns", n_segments=nfin))
+        return out
     while math.ceil(n_max / 2 ** level) > int(sch.get("finest_segment", 1)):
         kind = "lines" if level == 0 else "segments"
         out.append(dict(epoch=e, level=level, kind=kind, label=f"L{level}_" + (
@@ -509,6 +522,52 @@ def _js(v):
     return v
 
 
+def start_values(cfg, sm, recs, log=print):
+    """Start model of the direct mode from the segment fits of the start epoch: thickness = segment values
+    interpolated to every column and smoothed (sigma start_smooth_cells), tilt = polynomial of degree
+    start_tilt_degree in the column coordinates (1: a gradient), Ti displacements zero (perfect crystal), strain
+    of each column's material."""
+    from scipy.interpolate import griddata
+    from scipy.ndimage import gaussian_filter
+    from . import crystal as cr
+    sch = cfg["schedule"]
+    pts, tv, tl = [], [], []
+    for r in recs.values():
+        c = r["cols"]
+        pts.append((r["j"], 0.5 * (c[0] + c[-1])))
+        tv.append(r["t_nm"])
+        tl.append(r["tilt"])
+    pts, tv, tl = np.array(pts, float), np.array(tv, float), np.array(tl, float)
+    J, I = np.mgrid[0:sm.shape[0], 0:sm.shape[1]]
+    t = griddata(pts, tv, (J, I), method="linear")
+    tn = griddata(pts, tv, (J, I), method="nearest")
+    t = np.where(np.isfinite(t), t, tn)
+    s_ = float(sch.get("start_smooth_cells", 3.0))
+    sm.t_nm = gaussian_filter(t, s_, mode="nearest") if s_ > 0 else t
+    deg = int(sch.get("start_tilt_degree", 1))
+    def design(jj, ii):
+        cols = [np.ones_like(jj, dtype=float)]
+        for d in range(1, deg + 1):
+            for a in range(d + 1):
+                cols.append((jj / 100.0) ** a * (ii / 100.0) ** (d - a))
+        return np.stack(cols, -1)
+    A = design(pts[:, 0], pts[:, 1])
+    w = np.ones(len(pts))
+    for _ in range(3):                                   # robust: down-weight outliers (failed segment fits)
+        coef = np.linalg.lstsq(A * w[:, None], tl * w[:, None], rcond=None)[0]
+        res = np.hypot(*(tl - A @ coef).T)
+        sc_ = 1.4826 * np.median(res) + 1e-3
+        w = 1.0 / np.sqrt(1.0 + (res / (2.5 * sc_)) ** 2)
+    sm.tilt = (design(J.astype(float), I.astype(float)) @ coef).reshape(sm.shape + (2,))
+    if sch.get("start_uw", "zero") == "zero":
+        sm.uw[:] = 0.0
+    mats = tuple(cr.MATERIALS[m] for m in cfg["simulator"]["materials"])
+    sm.strain = pt.initial_strain(sm, mats)
+    log(f"start values: thickness {np.nanmin(sm.t_nm):.1f}-{np.nanmax(sm.t_nm):.1f} nm (smoothed {s_:g} cells), "
+        f"tilt polynomial degree {deg} (rms deviation of the segments {np.sqrt(np.mean(res ** 2)):.2f} mrad), "
+        f"Ti displacements {'zero' if sch.get('start_uw', 'zero') == 'zero' else 'from the segments'}")
+
+
 def merge(cfg, epoch, phase, log=print):
     """Model after a phase = input model + all records of the phase (replayed); after phase 1 of the line epoch the
     SrTiO3 / BaTiO3 classification."""
@@ -538,6 +597,8 @@ def merge(cfg, epoch, phase, log=print):
         with open(hpc._p(cfg, "layers.json"), "w") as fh:
             json.dump(dict(period_nm=lm.period_nm, duty=lm.duty, phase_nm=lm.phase_nm, blur_nm=lm.blur_nm,
                            lo=lm.lo, hi=lm.hi, sto_lines=[int(v) for v in np.nonzero(sto_line)[0]]), fh, indent=1)
+    if info["kind"] == "lines" and phase == 1 and cfg["schedule"].get("mode", "coarse_to_fine") == "direct":
+        start_values(cfg, sm, recs={**_records(cfg, epoch, 0), **recs}, log=log)
     os.makedirs(hpc._p(cfg, "models"), exist_ok=True)
     hpc.save_model(hpc.model_path(cfg, epoch, phase), sm)
     log(f"merged epoch {epoch} phase {phase}: {len(recs)} segments")
@@ -567,7 +628,7 @@ def run_evaluate(cfg, epoch, task, ntasks, local=0):
         jj, ii = sm.block(j, i_c, ref.sim.n_sc)
         nc = max(sm.n_layers, int(round(sm.t_nm[j, i_c] * 10 / ref.sim.Lz)))
         loss = ref.evaluate(j, i_c, red, sel, sm.tilt[j, i_c], sm.uw[np.ix_(jj, ii)], sm.strain[np.ix_(jj, ii)], nc,
-                            grad=False)[0]
+                            grad=False, offset=ref.probe_offset(j, i_c) if info["kind"] == "finest" else None)[0]
         out.append(dict(j=j, cols=list(cols), loss=float(loss), npx=int(sel.sum())))
     os.makedirs(hpc._p(cfg, "updates"), exist_ok=True)
     with open(hpc._p(cfg, f"updates/eval_e{epoch}_t{task}.json"), "w") as f:
@@ -956,8 +1017,11 @@ subject says which epoch, e.g. {job_name}_e05_L4_16seg.  The end of the job log 
 
 def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options, schedule, slurm, email=None,
                branch="main", dataset_name=None, seconds_per_visit=None, nomad=None, total_counts_map=None,
-               with_code=False):
-    """Job folder (+ .tar.gz) for the coarse-to-fine run on a SLURM GPU cluster.
+               with_code=False, experiment="interpolate"):
+    """Job folder (+ .tar.gz) for the reconstruction on a SLURM GPU cluster.
+
+    experiment: pattern matched at a column in the finest epochs: "interpolate" (bilinear from the 4 nearest
+    frames) or "nearest" (the measured frame closest to the column; the simulated probe sits at its position).
 
     nomad: dict(api, upload_id, folder[, results, chunk_mb]) -- every epoch is pushed to that NOMAD project;
     total_counts_map: total counts of every pattern (saves reading all frames for the SrTiO3 / BaTiO3 assignment);
@@ -990,7 +1054,8 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
                region=[int(v) for v in region], simulator=simulator,
                options=asdict(options) if not isinstance(options, dict) else options, schedule=schedule,
                tile_cells=8, slurm=sl, notify=dict(email=email, method="slurm") if email else {},
-               seconds_per_visit=seconds_per_visit, nomad=dict(nomad) if nomad else None)
+               seconds_per_visit=seconds_per_visit, nomad=dict(nomad) if nomad else None,
+               experiment=experiment)
     with open(os.path.join(job_dir, "config.json"), "w") as f:
         json.dump(cfg, f, indent=1)
     cfg["_dir"] = job_dir

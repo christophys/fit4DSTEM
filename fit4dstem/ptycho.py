@@ -372,6 +372,12 @@ class PtychoOptions:
     uw_bound: float = 60.0
     tilt_bound: float = 1.0
     configurations: int = 5             # A-site configurations of mixed columns (alternating cell by cell)
+    tilt_starts: str = "none"           # extra start values of the tilt per visit: "none", "mirror_x" (tilt x and
+    #                                     u mirrored), "offsets" (tilt_offsets), "mirror_x+offsets"
+    tilt_offsets: tuple = ()            # ((dx, dy), ...) mrad added to the current tilt (screened, best refined)
+    tilt_refine_top: int = 2            # starts refined: the current one + the best (top - 1) screened others
+    tilt_switch_gain: float = 0.01      # another start must lower the misfit by this fraction to be taken
+    thickness_steps: int = 2            # thickness search per visit: up to this many cells in the better direction
     sigma_depth_pm: float = 10.0        # smoothness along the beam: neighbouring layers of a column are pulled
     reg_depth: float = 1.0              # ... towards equal displacements (weight; sigma 0 = off)
 
@@ -443,7 +449,22 @@ class PtychoRefiner:
         jj, ii = sm.block(j, i, n)
         return jj, ii
 
-    def evaluate(self, j, i, red, sel, tilt, uw_block, strain_block, n_cells, grad=True):
+    def probe_offset(self, j, i, G=None):
+        """(x, y) offset (Å, supercell frame) of the probe from the centre of column (j, i): the position of the
+        measured frame used when the experiment is the nearest frame (0 when interpolating)."""
+        sm, sim = self.sm, self.sim
+        Y, X = sm.scan_position(j, i)
+        dY, dX = self.exp.offset(Y, X) if hasattr(self.exp, "offset") else (0.0, 0.0)
+        if dY == 0 and dX == 0:
+            return (0.0, 0.0)
+        a = np.radians(sm.angle_deg)
+        dp = dX * np.cos(a) + dY * np.sin(a)
+        ds_ = -dX * np.sin(a) + dY * np.cos(a)
+        G = G or sim.grid(np.zeros(3))
+        n = sim.n_sc
+        return (dp / sm.d * G["Lx"] / n, ds_ / sm.d * G["Ly"] / n)
+
+    def evaluate(self, j, i, red, sel, tilt, uw_block, strain_block, n_cells, grad=True, offset=None):
         """Loss (Anscombe, selected pixels), residual vector, and (if grad) gradients w.r.t. tilt (2,) and the
         layer displacements of all block columns (n, n, N, 2)."""
         sim, sm, model = self.sim, self.sm, self.model
@@ -473,6 +494,8 @@ class PtychoRefiner:
             es.append(eL)
         k = -np.asarray(tilt, float) * 1e-3 / sim.lam
         r0 = ((h + 0.5) * G["Lx"] / n, (h + 0.5) * G["Ly"] / n)
+        if offset is not None:
+            r0 = (r0[0] + offset[0], r0[1] + offset[1])
         sizes = layer_sizes(n_cells, N)
         Psi, cps, P = sim.forward(G, ts, sizes, k, r0, keep=grad)
         I, samp = sim.render(Psi, G, red, model, (sc[0], sc[1], sc[2]))
@@ -520,19 +543,27 @@ class PtychoRefiner:
         tilt0 = sm.tilt[j, i].copy()
         n_cells = max(N, int(round(sm.t_nm[j, i] * 10 / sim.Lz)))
         t0 = time.time()
-        loss0 = self.evaluate(j, i, red, sel, tilt0, uw_block, strain_block, n_cells, grad=False)[0]
-        # thickness: +-1 unit cell (added to / removed from the layers in turn)
+        off = self.probe_offset(j, i)
+
+        def ev(*args, **kw):
+            return self.evaluate(*args, offset=off, **kw)
+        loss0 = ev(j, i, red, sel, tilt0, uw_block, strain_block, n_cells, grad=False)[0]
+        # thickness: +-1 unit cell, then further steps in the better direction while the misfit decreases
+        # (cells added to / removed from the layers in turn)
         if opt.refine_thickness:
             best = (loss0, n_cells)
             for dn in (-1, 1):
-                L_ = self.evaluate(j, i, red, sel, tilt0, uw_block, strain_block, n_cells + dn, grad=False)[0]
+                L_ = ev(j, i, red, sel, tilt0, uw_block, strain_block, n_cells + dn, grad=False)[0]
                 if L_ < best[0]:
                     best = (L_, n_cells + dn)
-            if best[1] != n_cells:
-                for dn in (2 * (best[1] - n_cells),):
-                    L_ = self.evaluate(j, i, red, sel, tilt0, uw_block, strain_block, n_cells + dn, grad=False)[0]
-                    if L_ < best[0]:
-                        best = (L_, n_cells + dn)
+            step = best[1] - n_cells
+            k_ = 1
+            while step and k_ < max(1, int(getattr(opt, "thickness_steps", 2))) and best[1] + step >= N:
+                L_ = ev(j, i, red, sel, tilt0, uw_block, strain_block, best[1] + step, grad=False)[0]
+                if L_ >= best[0]:
+                    break
+                best = (L_, best[1] + step)
+                k_ += 1
             n_cells = best[1]
         # local displacements (local x local columns, all layers) and the central tilt by L-BFGS with adjoint
         # gradients; neighbour-mean regularization (means from the current model)
@@ -544,44 +575,68 @@ class PtychoRefiner:
                       if 0 <= jb + dj < n and 0 <= ib + di < n]
                 nbm[a, b_] = np.mean(nb, 0)
         st_t, st_u = 0.1, 5.0                                   # variable scales: 0.1 mrad, 5 pm
-
-        def unpack(x):
-            tilt = tilt0 + x[:2] * st_t
-            ub = uw_block.copy()
-            ub[lo:hi, lo:hi] = (uw_block[lo:hi, lo:hi].ravel() + x[2:] * st_u).reshape(opt.local, opt.local, N, 2)
-            return tilt, ub
+        # start values of the tilt (and the local displacements): the current ones, optionally the mirror image
+        # (tilt x and u change sign together) and offsets; screened without gradients, the best refined
+        starts = [("current", tilt0.copy(), uw_block)]
+        mode = str(getattr(opt, "tilt_starts", "none") or "none")
+        if "mirror" in mode:
+            ub_m = uw_block.copy()
+            ub_m[lo:hi, lo:hi, :, 0] *= -1
+            starts.append(("mirror_x", tilt0 * np.array([-1.0, 1.0]), ub_m))
+        if "offsets" in mode:
+            for d in getattr(opt, "tilt_offsets", ()) or ():
+                starts.append((f"offset {tuple(d)}", tilt0 + np.asarray(d, float), uw_block))
+        if len(starts) > 1:                 # the current start is always refined, plus the best screened others
+            scored = sorted(((ev(j, i, red, sel, t_, u_, strain_block, n_cells, grad=False)[0], nm_, t_, u_)
+                             for nm_, t_, u_ in starts[1:]), key=lambda v: v[0])
+            starts = starts[:1] + [(nm_, t_, u_) for _L, nm_, t_, u_ in
+                                   scored[:max(0, int(getattr(opt, "tilt_refine_top", 2)) - 1)]]
         hist = []
 
-        def fun(x):
-            tilt, ub = unpack(x)
-            loss, r, gt, gu = self.evaluate(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=True)
-            loc = ub[lo:hi, lo:hi]
-            reg_u = wreg * opt.reg_uw * np.sum(((loc - nbm) / opt.sigma_uw_pm) ** 2)
-            reg_t = wreg * np.sum(((tilt - tilt0) / opt.sigma_tilt_prior) ** 2)
-            reg_d, g_d = depth_smoothness(loc, opt.sigma_depth_pm, wreg * opt.reg_depth)
-            f = loss + reg_u + reg_t + reg_d
-            g_loc = gu[lo:hi, lo:hi] + wreg * opt.reg_uw * 2 * (loc - nbm) / opt.sigma_uw_pm ** 2 + g_d
-            g_t = gt + wreg * 2 * (tilt - tilt0) / opt.sigma_tilt_prior ** 2
-            hist.append((f, loss))
-            return f, np.r_[g_t * st_t, g_loc.ravel() * st_u]
-        nvar = 2 + opt.local ** 2 * N * 2
-        bounds = [(-opt.tilt_bound / st_t, opt.tilt_bound / st_t)] * 2
-        cur = uw_block[lo:hi, lo:hi].ravel()
-        bounds += [((-opt.uw_bound - c) / st_u, (opt.uw_bound - c) / st_u) for c in cur]
-        res = minimize(fun, np.zeros(nvar), jac=True, method="L-BFGS-B", bounds=bounds,
-                       options=dict(maxiter=opt.iterations, maxfun=opt.iterations + 3))
-        tilt, ub = unpack(res.x)
-        loss1 = self.evaluate(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=False)[0]
+        def run(tilt_s, ub_s):
+            def unpack(x):
+                tilt = tilt_s + x[:2] * st_t
+                ub = ub_s.copy()
+                ub[lo:hi, lo:hi] = (ub_s[lo:hi, lo:hi].ravel() + x[2:] * st_u).reshape(opt.local, opt.local, N, 2)
+                return tilt, ub
+
+            def fun(x):
+                tilt, ub = unpack(x)
+                loss, r, gt, gu = ev(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=True)
+                loc = ub[lo:hi, lo:hi]
+                reg_u = wreg * opt.reg_uw * np.sum(((loc - nbm) / opt.sigma_uw_pm) ** 2)
+                reg_t = wreg * np.sum(((tilt - tilt_s) / opt.sigma_tilt_prior) ** 2)
+                reg_d, g_d = depth_smoothness(loc, opt.sigma_depth_pm, wreg * opt.reg_depth)
+                f = loss + reg_u + reg_t + reg_d
+                g_loc = gu[lo:hi, lo:hi] + wreg * opt.reg_uw * 2 * (loc - nbm) / opt.sigma_uw_pm ** 2 + g_d
+                g_t = gt + wreg * 2 * (tilt - tilt_s) / opt.sigma_tilt_prior ** 2
+                hist.append((f, loss))
+                return f, np.r_[g_t * st_t, g_loc.ravel() * st_u]
+            nvar = 2 + opt.local ** 2 * N * 2
+            bounds = [(-opt.tilt_bound / st_t, opt.tilt_bound / st_t)] * 2
+            cur = ub_s[lo:hi, lo:hi].ravel()
+            bounds += [((-opt.uw_bound - c) / st_u, (opt.uw_bound - c) / st_u) for c in cur]
+            res = minimize(fun, np.zeros(nvar), jac=True, method="L-BFGS-B", bounds=bounds,
+                           options=dict(maxiter=opt.iterations, maxfun=opt.iterations + 3))
+            tilt, ub = unpack(res.x)
+            return ev(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=False)[0], tilt, ub
+        results = [(run(t_, u_), nm_) for nm_, t_, u_ in starts]
+        # another start replaces the current one only if it lowers the misfit by more than tilt_switch_gain
+        # (single patterns hardly distinguish tilt x = -6, 0, +6 mrad: avoid jumps on noise)
+        g_sw = float(getattr(opt, "tilt_switch_gain", 0.01))
+        cur_loss = results[0][0][0]
+        (loss1, tilt, ub), start_used = min(results, key=lambda v: v[0][0] if v[1] == "current"
+                                            else v[0][0] / max(1.0 - g_sw, 1e-6) if v[0][0] < cur_loss else np.inf)
         # strain of the central column: one damped Gauss-Newton step with a finite-difference Jacobian
         strain_c = strain_block[h, h].copy()
         if opt.refine_strain:
-            r_base = self.evaluate(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=False)[1]
+            r_base = ev(j, i, red, sel, tilt, ub, strain_block, n_cells, grad=False)[1]
             J = []
             dstep = 2e-3
             for c in range(3):
                 sb = strain_block.copy()
                 sb[h, h, c] += dstep
-                J.append((self.evaluate(j, i, red, sel, tilt, ub, sb, n_cells, grad=False)[1] - r_base) / dstep)
+                J.append((ev(j, i, red, sel, tilt, ub, sb, n_cells, grad=False)[1] - r_base) / dstep)
             J = np.array(J).T
             s0 = initial_strain_value(sm, j, i, sim.materials)
             A = J.T @ J + np.eye(3) * (wreg / opt.sigma_strain ** 2)
@@ -589,7 +644,7 @@ class PtychoRefiner:
             step = np.clip(np.linalg.solve(A, rhs), -0.01, 0.01)
             sb = strain_block.copy()
             sb[h, h] = strain_c + step
-            L_s = self.evaluate(j, i, red, sel, tilt, ub, sb, n_cells, grad=False)[0]
+            L_s = ev(j, i, red, sel, tilt, ub, sb, n_cells, grad=False)[0]
             if L_s < loss1:
                 strain_block, loss1 = sb, L_s
         # update the model
@@ -605,7 +660,7 @@ class PtychoRefiner:
         return dict(cell=(j, i), scan=(float(Y), float(X)), chi2_start=loss0 / npx, chi2=loss1 / npx,
                     n_cells=n_cells, layer_cells=layer_sizes(n_cells, N), tilt=tilt.copy(), dtilt=dt,
                     uw_local=ub[lo:hi, lo:hi].copy(), uw=ub[h, h].copy(), strain=strain_block[h, h].copy(),
-                    evaluations=len(hist), seconds=time.time() - t0)
+                    evaluations=len(hist), seconds=time.time() - t0, tilt_start=start_used)
 
 
 def initial_strain_value(sm, j, i, materials):
@@ -658,7 +713,7 @@ def evaluate_all(refiner: PtychoRefiner, cells):
         jj, ii = sm.block(j, i, sim.n_sc)
         n_cells = max(sm.n_layers, int(round(sm.t_nm[j, i] * 10 / sim.Lz)))
         loss = refiner.evaluate(j, i, red, sel, sm.tilt[j, i], sm.uw[np.ix_(jj, ii)], sm.strain[np.ix_(jj, ii)],
-                                n_cells, grad=False)[0]
+                                n_cells, grad=False, offset=refiner.probe_offset(j, i))[0]
         out[(j, i)] = loss / sel.sum()
         tot += loss
         npx += int(sel.sum())

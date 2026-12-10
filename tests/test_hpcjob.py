@@ -86,3 +86,61 @@ def test_status_for_the_slurm_mail(tmp_path):
     assert "scontrol update JobId=$SLURM_JOB_ID" in script and "trap on_error ERR" in script
     assert subprocess.run(["bash", "-n"], input=script.encode()).returncode == 0
     assert subprocess.run(["bash", "-n"], input=hj.SUBMIT_SH.format(**fmt).encode()).returncode == 0
+
+
+def test_direct_plan_and_start_values():
+    m = _model()
+    region = (5, 35, 5, 55)
+    cfg = dict(region=region, schedule=dict(mode="direct", start_level=2, finest_epochs=3,
+                                            start_smooth_cells=1.0, start_tilt_degree=1),
+               simulator=dict(materials=["BaTiO3", "SrTiO3"]))
+    P = hj.plan(cfg, m)
+    assert [p["kind"] for p in P] == ["lines", "finest", "finest", "finest"]
+    lines = hj.lines_in(m, region)
+    segs = hj.segments(lines, 2)
+    assert P[0]["n_segments"] == len(segs) and max(len(c) for _j, c in hj.segments(lines, 99)) == 1
+    # segment records: thickness 60 + 0.5 j, tilt = gradient (0.02 j, -0.03 i) + 1 outlier
+    recs = {}
+    for k, (j, cols) in enumerate(segs):
+        ic = 0.5 * (cols[0] + cols[-1])
+        tilt = [0.02 * j + 1.0, -0.03 * ic]
+        if k == 3:
+            tilt = [9.0, 9.0]
+        recs[f"{j}:{cols[0]}"] = dict(kind="lines", j=j, cols=list(cols), t_nm=60 + 0.5 * j, tilt=tilt,
+                                      uw=[[5, 5]] * 3, strain=[0, 0, 0])
+    m.uw[:] = 7.0
+    hj.start_values(cfg, m, recs, log=lambda s: None)
+    J, I = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+    assert np.allclose(m.tilt[..., 0], 0.02 * J + 1.0, atol=0.05) and np.allclose(m.tilt[..., 1], -0.03 * I,
+                                                                                   atol=0.05)
+    jj = slice(8, 20)
+    assert np.allclose(m.t_nm[jj, 10], 60 + 0.5 * np.arange(8, 20), atol=0.3)
+    assert np.all(m.uw == 0)
+
+
+def test_experiment_nearest_frame():
+    import types
+    from fit4dstem import supercell as sc
+    frames = {}
+
+    class DS:
+        scan_shape = (10, 10)
+
+        def frame(self, y, x):
+            frames[(y, x)] = frames.get((y, x), 0) + 1
+            return np.full((4, 4), 10.0 * y + x)
+    cal = types.SimpleNamespace(centre_map=np.zeros((10, 10, 2)), G_map=np.tile(np.eye(2), (10, 10, 1, 1)))
+    got = []
+    import fit4dstem.fitting as fm
+    orig = fm.reduce_frame
+    fm.reduce_frame = lambda f, c, G, model: got.append(float(f[0, 0])) or f
+    try:
+        ex = sc.ExperimentInterpolator(DS(), cal, None, mode="nearest")
+        ex.reduced(3.4, 6.6)
+        assert got[-1] == 37.0 and ex.offset(3.4, 6.6) == (-0.3999999999999999, 0.40000000000000036) or \
+            np.allclose(ex.offset(3.4, 6.6), (-0.4, 0.4))
+        ei = sc.ExperimentInterpolator(DS(), cal, None)
+        ei.reduced(3.5, 6.0)
+        assert np.isclose(got[-1], 0.5 * 36 + 0.5 * 46) and ei.offset(3.5, 6.0) == (0.0, 0.0)
+    finally:
+        fm.reduce_frame = orig

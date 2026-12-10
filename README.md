@@ -273,6 +273,31 @@ does).
   * `python -m fit4dstem.hpc benchmark config.json` measures the seconds per probe position on the cluster.
     `run-local` runs the whole job without SLURM.
 
+### Direct schedule, tilt starts and the experimental pattern
+
+New jobs use the **direct schedule** (tab 5, *schedule*): the first epoch fits every line in a few segments
+(default 4 per line, averaged patterns) only to obtain start values -- the thickness of every column
+(segment values interpolated and smoothed) and the tilt as a gradient (a plane fitted robustly to the segment
+tilts) -- and assigns SrTiO3 / BaTiO3 from the Z contrast; the Ti displacements start from zero (perfect
+crystal). All further epochs work on the final grid (one pattern per column). The former coarse-to-fine
+schedule (lines, halves, quarters, ...) remains selectable.
+
+**Tilt starts** (`PtychoOptions.tilt_starts`, dashboard *tilt starts*): per visit, besides the current tilt,
+the mirror image (tilt x and the Ti displacement u reversed) and/or tilt x ± an offset are tried; the current
+start and the best `tilt_refine_top − 1` screened others are refined, and another start replaces the current
+one only if it lowers the misfit by more than `tilt_switch_gain` (1 %). Tilt x and u can compensate each other:
+single-pattern fits of 10 Image-21 frames (BaTiO3 layer centres) from three starts ended at tilt x ≈ −6, 0 and
++6 mrad with misfits within a few per cent (best of three vs. a single start: 0.4–2.5 % lower median χ²);
+screening without refinement picked the best start in only 5 of 10 cases. Dashboard default: mirror start,
+2 refined starts (about twice the time per visit).
+
+**Experimental pattern** (`config["experiment"]`, dashboard *experiment*): `interpolate` -- bilinear
+interpolation of the 4 frames around the column (less noise, blurred by up to half a scan step) -- or `nearest`
+-- the frame closest to the column, with the simulated probe placed at that frame's position
+(`ExperimentInterpolator(mode="nearest")`, `PtychoRefiner.probe_offset`). On the 10 test frames the interpolated pattern gave
+a 10 % lower χ² with practically the same parameters (tilt within 0.06 mrad, Ti displacements within 3 pm rms);
+default: interpolate.
+
 ### GPU cluster via NOMAD (tab 5, `fit4dstem.nomad_hpc`)
 
 1. Open the data set from a NOMAD upload (tab 1), calibrate it (tab 2: lattice, background, full pass) and load the
