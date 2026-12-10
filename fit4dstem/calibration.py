@@ -337,51 +337,113 @@ def disc_mask(shape, centre, G, radius, margin, U=None, hk_max=60):
     return (r <= radius + margin).reshape(ny, nx)
 
 
-def background_smooth(frame, mask_discs, sigma):
-    """Normalized convolution: smooth estimate of the background from the pixels between the discs."""
-    m = (~mask_discs).astype(np.float32)
-    num = ndimage.gaussian_filter(frame * m, sigma, mode="nearest")
-    den = ndimage.gaussian_filter(m, sigma, mode="nearest")
-    return num / np.maximum(den, 1e-6)
+def _neg(B, f, tol):
+    """Pixels where the background exceeds the data by more than tol noise sigmas (sqrt of the background)."""
+    return (B - f) > tol * np.sqrt(np.maximum(B, 1.0))
 
 
-def background_radial(frame, mask_discs, centre, n_harm=2, n_knots=12):
-    """Background model B(r, phi) = spline(r) * (1 + sum_m a_m cos(m phi) + b_m sin(m phi)) fitted to the pixels
-    between the discs (linear least squares in log-free form)."""
-    ny, nx = frame.shape
+def background_smooth(frame, mask_discs, sigma, neg_penalty=0.0, n_iter=6, neg_tolerance=1.0):
+    """Normalized convolution: smooth estimate of the background from the pixels between the discs.
+
+    neg_penalty > 0: wherever the background exceeds the data (negative counts in data - background, also inside
+    the discs), the pixel enters the weighted normalized convolution with weight ``neg_penalty`` and the data as
+    target, i.e. the estimate minimizes  sum_free (f - B)^2 + neg_penalty * sum_{B > f} (B - f)^2  for a Gaussian
+    smoother (iteratively reweighted, a few iterations).  Only deficits larger than ``neg_tolerance`` Poisson
+    sigmas count, so that noise in dark parts of the discs does not pull the background down."""
+    f = np.asarray(frame, np.float64)
+    m = (~mask_discs).astype(np.float64)
+    den0 = ndimage.gaussian_filter(m, sigma, mode="nearest")
+    B = ndimage.gaussian_filter(f * m, sigma, mode="nearest") / np.maximum(den0, 1e-6)
+    if not neg_penalty or neg_penalty <= 0:
+        return B
+    for _ in range(n_iter):
+        neg = _neg(B, f, neg_tolerance)
+        if not neg.any():
+            break
+        w = m + neg_penalty * neg
+        tgt = np.where(neg, f + neg_tolerance * np.sqrt(np.maximum(B, 1.0)), f)
+        Bn = ndimage.gaussian_filter(tgt * w, sigma, mode="nearest") / np.maximum(
+            ndimage.gaussian_filter(w, sigma, mode="nearest"), 1e-6)
+        if np.allclose(Bn, B, rtol=1e-4, atol=1e-3):
+            B = Bn
+            break
+        B = Bn
+    return B
+
+
+def _radial_basis(R, rmax, spacing):
+    """Cubic B-spline basis in r (uniform knots, spacing px) evaluated at R (flattened): (n_pix, n_basis)."""
+    from scipy.interpolate import BSpline
+    k = 3
+    n_int = max(2, int(np.ceil(rmax / max(spacing, 1.0))))
+    inner = np.linspace(0, rmax, n_int + 1)
+    h = inner[1] - inner[0]
+    t = np.r_[inner[0] - h * np.arange(k, 0, -1), inner, inner[-1] + h * np.arange(1, k + 1)]
+    r = np.clip(R.ravel(), 0, rmax)
+    return BSpline.design_matrix(r, t, k).toarray(), len(t) - k - 1
+
+
+def background_radial(frame, mask_discs, centre, n_harm=2, sigma=6.0, neg_penalty=0.0, smooth_weight=1.0,
+                      n_iter=6, neg_tolerance=1.0):
+    """Background B(r, phi) = s_0(r) + sum_m [s_cm(r) cos(m phi) + s_sm(r) sin(m phi)] with cubic B-splines s(r)
+    (knot spacing = sigma px) fitted to the pixels between the discs; a second-difference roughness penalty on the
+    spline coefficients (P-spline) keeps B smooth also where no free pixels constrain it (inside and between
+    close discs, near the centre).  neg_penalty > 0 penalizes B > data on all pixels (negative counts in
+    data - background), solved by iteratively reweighted least squares."""
+    f = np.asarray(frame, np.float64)
+    ny, nx = f.shape
     Y, X = np.mgrid[0:ny, 0:nx]
     dy, dx = Y - centre[0], X - centre[1]
     R = np.hypot(dy, dx)
-    P = np.arctan2(dy, dx)
-    rmax = R.max()
-    knots = np.linspace(0, rmax, n_knots)
-    # piecewise-linear radial basis (hat functions) times harmonics
-    hats = []
-    for i, k in enumerate(knots):
-        lo = knots[i - 1] if i > 0 else k - 1e-9
-        hi = knots[i + 1] if i < len(knots) - 1 else k + 1e-9
-        h = np.where(R <= k, (R - lo) / max(k - lo, 1e-9), (hi - R) / max(hi - k, 1e-9))
-        hats.append(np.clip(h, 0, 1))
-    cols = []
-    for h in hats:
-        cols.append(h)
-        for m in range(1, n_harm + 1):
-            cols.append(h * np.cos(m * P))
-            cols.append(h * np.sin(m * P))
-    A = np.stack([c.ravel() for c in cols], 1)
-    sel = (~mask_discs).ravel()
-    w = 1 / np.sqrt(np.maximum(frame.ravel()[sel], 1.0))
-    coef, *_ = np.linalg.lstsq(A[sel] * w[:, None], frame.ravel()[sel] * w, rcond=None)
-    return np.clip((A @ coef).reshape(ny, nx), 0, None)
+    P = np.arctan2(dy, dx).ravel()
+    S, nb = _radial_basis(R, R.max(), max(float(sigma), 2.0))
+    cols = [S]
+    for m in range(1, n_harm + 1):
+        cols += [S * np.cos(m * P)[:, None], S * np.sin(m * P)[:, None]]
+    A = np.concatenate(cols, 1)
+    nc = A.shape[1] // nb
+    D = np.diff(np.eye(nb), 2, axis=0)
+    Pen = np.kron(np.eye(nc), D.T @ D)
+    fv = f.ravel()
+    free = (~mask_discs).ravel()
+    var = np.maximum(fv, 1.0)
+    w = free / var
+    AtWA = A.T @ (A * w[:, None])
+    lam = smooth_weight * np.trace(AtWA) / A.shape[1] * (max(float(sigma), 2.0) / 2.0) ** 2 * 1e-2
+    coef = np.linalg.lstsq(AtWA + lam * Pen, A.T @ (w * fv), rcond=None)[0]
+    B = A @ coef
+    if neg_penalty and neg_penalty > 0:
+        for _ in range(n_iter):
+            neg = _neg(B, fv, neg_tolerance)
+            if not neg.any():
+                break
+            wn = w + neg_penalty * neg / var
+            tgt = np.where(neg, fv + neg_tolerance * np.sqrt(np.maximum(B, 1.0)), fv)
+            coef = np.linalg.lstsq(A.T @ (A * wn[:, None]) + lam * Pen, A.T @ (wn * tgt), rcond=None)[0]
+            Bn = A @ coef
+            if np.allclose(Bn, B, rtol=1e-4, atol=1e-3):
+                B = Bn
+                break
+            B = Bn
+    return np.clip(B.reshape(ny, nx), 0, None)
 
 
-def background(frame, mask_discs, method="smooth", sigma=6.0, centre=None):
+def background(frame, mask_discs, method="smooth", sigma=6.0, centre=None, neg_penalty=0.0, neg_tolerance=1.0):
     if method == "radial":
         return background_radial(frame, mask_discs, centre if centre is not None else
-                                 (frame.shape[0] / 2, frame.shape[1] / 2))
+                                 (frame.shape[0] / 2, frame.shape[1] / 2), sigma=sigma, neg_penalty=neg_penalty,
+                                 neg_tolerance=neg_tolerance)
     if method == "none":
         return np.zeros_like(frame)
-    return background_smooth(frame, mask_discs, sigma)
+    return background_smooth(frame, mask_discs, sigma, neg_penalty, neg_tolerance=neg_tolerance)
+
+
+def negative_fraction(frame, B, mask_discs=None):
+    """Share of the pixels (inside the discs if a mask is given) and of the counts with data - background < 0."""
+    d = np.asarray(frame, float) - B
+    sel = np.ones(d.shape, bool) if mask_discs is None else mask_discs
+    neg = (d < 0) & sel
+    return float(neg.sum() / max(sel.sum(), 1)), float(-d[neg].sum() / max(np.asarray(frame, float)[sel].sum(), 1))
 
 
 def choose_background_sigma(frames, masks, sigmas=(2, 3, 4, 6, 8, 12, 16), holdout_px=2.0, dist_maps=None,
@@ -459,6 +521,8 @@ class Calibration:
     bg_method: str = "smooth"
     bg_sigma: float = 6.0
     bg_margin: float = 1.5
+    bg_neg_penalty: float = 0.0          # penalty for data - background < 0 (0 = off) ...
+    bg_neg_tolerance: float = 1.0        # ... beyond this many Poisson sigmas
     # crystal assignment: detector basis vector i = sum_j B_cry[j, i] * crystal reciprocal axis j (1/A)
     B_cry: np.ndarray = field(default_factory=lambda: np.eye(2))
     mrad_per_px: float = 0.0
@@ -484,15 +548,18 @@ class Calibration:
         s.append(f"lattice |g1| = {np.linalg.norm(self.G0[:, 0]):.2f} px, |g2| = {np.linalg.norm(self.G0[:, 1]):.2f} px")
         if d.order >= 2:
             s.append(f"distortion order {d.order}: non-linear part up to {d.magnitude(self.det_shape):.2f} px")
-        s.append(f"background: {self.bg_method}" + (f", sigma {self.bg_sigma:.1f} px" if self.bg_method == "smooth"
-                                                    else ""))
+        s.append(f"background: {self.bg_method}" + (f", sigma {self.bg_sigma:.1f} px" if self.bg_method != "none"
+                                                    else "") + (f", negative-count penalty {self.bg_neg_penalty:g}"
+                                                                if self.bg_neg_penalty and self.bg_method != "none"
+                                                                else ""))
         return "; ".join(s)
 
     def to_dict(self):
         return dict(det_shape=list(self.det_shape), radius_px=self.radius_px, edge_px=self.edge_px,
                     distortion=self.distortion.to_dict(), centre0=self.centre0.tolist(), G0=self.G0.tolist(),
                     g_max_px=self.g_max_px, bg_method=self.bg_method, bg_sigma=self.bg_sigma,
-                    bg_margin=self.bg_margin, B_cry=np.asarray(self.B_cry).tolist(), mrad_per_px=self.mrad_per_px,
+                    bg_margin=self.bg_margin, bg_neg_penalty=self.bg_neg_penalty,
+                    bg_neg_tolerance=self.bg_neg_tolerance, B_cry=np.asarray(self.B_cry).tolist(), mrad_per_px=self.mrad_per_px,
                     zone_assignment=self.zone_assignment, centre_map_source=self.centre_map_source)
 
     @classmethod
@@ -512,6 +579,8 @@ class Calibration:
         c.bg_method = str(d.get("bg_method", "smooth"))
         c.bg_sigma = float(d.get("bg_sigma", 6.0))
         c.bg_margin = float(d.get("bg_margin", 1.5))
+        c.bg_neg_penalty = float(d.get("bg_neg_penalty", 0.0))
+        c.bg_neg_tolerance = float(d.get("bg_neg_tolerance", 1.0))
         c.B_cry = np.asarray(d.get("B_cry", np.eye(2)), float)
         c.mrad_per_px = float(d.get("mrad_per_px", 0.0))
         c.zone_assignment = dict(d.get("zone_assignment") or {})
@@ -574,7 +643,37 @@ class Calibration:
 
     def background(self, frame, c, G):
         m = self.disc_mask(c, G)
-        return background(frame, m, self.bg_method, self.bg_sigma, centre=self.distortion.forward(c[None])[0])
+        return background(frame, m, self.bg_method, self.bg_sigma, centre=self.distortion.forward(c[None])[0],
+                          neg_penalty=self.bg_neg_penalty, neg_tolerance=self.bg_neg_tolerance)
+
+    # ---------------------------------------------------------------- storage
+    _ARRAYS = ("centre_map", "G_map", "quality_map", "bg_fraction_map", "counts_map", "coarse_centres", "coarse_G")
+
+    def save(self, path):
+        """Complete calibration (settings and the maps over the scan) as one .npz file (portable: JSON + arrays,
+        no pickle).  Load with :meth:`Calibration.load`."""
+        import json
+        meta = self.to_dict()
+        meta.update(hk_max=self.hk_max, coarse_positions=[list(map(int, p)) for p in self.coarse_positions],
+                    format="fit4dstem calibration", version=1)
+        arrays = {k: np.asarray(getattr(self, k)) for k in self._ARRAYS if getattr(self, k) is not None}
+        with open(path, "wb") as f:
+            np.savez_compressed(f, meta=np.array(json.dumps(meta)), **arrays)
+        return path
+
+    @classmethod
+    def load(cls, path):
+        import json
+        with np.load(path, allow_pickle=False) as d:
+            meta = json.loads(str(d["meta"]))
+            c = cls.from_dict(meta)
+            c.hk_max = int(meta.get("hk_max", c.hk_max))
+            c.centre_map_source = str(meta.get("centre_map_source", "none"))
+            c.coarse_positions = [tuple(p) for p in meta.get("coarse_positions", [])]
+            for k in cls._ARRAYS:
+                if k in d.files:
+                    setattr(c, k, np.array(d[k]))
+        return c
 
 
 def lattice_from_autocorrelation(frames, radius):

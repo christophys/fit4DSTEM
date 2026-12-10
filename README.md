@@ -298,6 +298,27 @@ does).
 The cluster uses a NOMAD **app token** (made by the dashboard, valid for up to 30 days or the maximum the NOMAD
 allows). It is only part of the start command, never stored in NOMAD: do not share the command.
 
+### Background between the discs
+
+`calibration.background` estimates the diffuse background from the pixels between the discs (mask margin
+`bg_margin`):
+
+* **smooth**: Gaussian normalized convolution (σ = `bg_sigma`; cross-validated choice in tab 2);
+* **radial**: B(r, φ) = s₀(r) + Σₘ sₘ(r)·cos/sin(mφ) with cubic B-splines in r (knot spacing σ) and a
+  second-difference roughness penalty (P-spline), so the model stays smooth where no free pixel constrains it
+  (inside and between close discs, near the centre). The earlier piecewise-linear version ignored σ and could
+  produce sharp features there;
+* **penalty for negative counts** (`bg_neg_penalty`, tab 2): pixels (also inside the discs) where data −
+  background is negative by more than `bg_neg_tolerance` Poisson σ enter the fit with this weight and the data as
+  target (iteratively reweighted), so the background does not exceed the data in the dark parts of the discs.
+  Without it, the background of the Image-21 patterns exceeds the data in about 45 % of the disc pixels; with a
+  penalty of 10 in about 20 % (mostly within the noise), and its share of the counts drops from about 45 % to 25 %.
+
+The complete calibration (settings and the maps of beam position, lattice, counts) is saved as
+`<name>.f4dcal.npz` (`Calibration.save` / `Calibration.load`, JSON + arrays, no pickle) and, in the dashboard,
+stored in the NOMAD project chosen in tab 1; *list* / *load calibration* in tab 2 find stored calibrations here
+and in the NOMAD projects (selected project, project of the data set).
+
 ### Smoothness of the Ti displacement along the beam
 
 With several depth layers, a layer displacement that the data do not determine can wander. All multi-layer fits
