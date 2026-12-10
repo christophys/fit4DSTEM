@@ -214,6 +214,7 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
     a.w_nm_token.value = TOKEN
     a.w_g_t0.value, a.w_g_fine.value, a.w_g_sdepth.value = 11.0, 3, 6.0
     a.w_g_nodes.value, a.w_g_maxn.value, a.w_g_chunk.value, a.w_g_email.value = 2, 2, 1, "x@example.org"
+    a.w_g_tlen.value, a.w_g_spl_hx.value = 6.5, 5.0
     a._g_check()
     assert "✅ data set in NOMAD" in a.w_g_check.value and "constant thickness" in a.w_g_check.value
     a._g_prepare()
@@ -222,6 +223,8 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
     cfg = json.loads(f["hpc_jobs/f4d_scan/config.json"])
     assert cfg["nomad"]["upload_id"] == "U1" and cfg["nomad"]["folder"] == "hpc_jobs/f4d_scan"
     assert cfg["options"]["sigma_depth_pm"] == 6.0 and cfg["schedule"]["finest_epochs"] == 3
+    assert cfg["schedule"]["mode"] == "spline" and cfg["schedule"]["tilt_length_nm"] == 6.5
+    assert cfg["schedule"]["spline_spacing_cells"] == [3.0, 5.0] and not cfg["schedule"]["final_refine_tilt"]
     assert cfg["slurm"]["nodes"] == 2 and "PYTHONPATH" in cfg["slurm"]["env_setup"]
     assert cfg["dataset"] == "data/scan.nxs"
     assert "#SBATCH --gres=gpu:a10080gb:2" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()

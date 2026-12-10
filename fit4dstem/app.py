@@ -1309,6 +1309,28 @@ class App:
                                         layout=W.Layout(width="200px"))
         self.w_pt_strain = W.Checkbox(value=True, description="local strain", indent=False,
                                       layout=W.Layout(width="130px"))
+        self.w_pt_exp = W.Dropdown(options=[("interpolated pattern (4 nearest frames)", "interpolate"),
+                                            ("pattern closest to the column", "nearest")], value="interpolate",
+                                   description="experiment", style=_S, layout=W.Layout(width="420px"),
+                                   tooltip="pattern matched at a column: bilinear interpolation of the 4 nearest "
+                                           "frames (less noise, slightly blurred), or the measured frame closest to "
+                                           "the column (the simulated probe is placed at its position)")
+        self.w_pt_tstart = W.Dropdown(options=[("current tilt only", "none"),
+                                               ("+ mirror image (tilt x and u reversed)", "mirror_x"),
+                                               ("+ tilt x ± offset", "offsets"),
+                                               ("+ mirror and tilt x ± offset", "mirror_x+offsets")],
+                                      value="mirror_x", description="tilt starts", style=_S,
+                                      layout=W.Layout(width="420px"),
+                                      tooltip="extra start values of the tilt per column: screened by the misfit, "
+                                              "the best refined (tilt x and the Ti displacement along x can "
+                                              "compensate each other)")
+        self.w_pt_toff = W.FloatText(value=6.0, description="offset (mrad)", style=_S, layout=W.Layout(width="200px"),
+                                     tooltip="tilt x ± this offset are tried (Image-21: minima at ≈ −6, 0, +6 mrad)")
+        self.w_pt_ttop = W.BoundedIntText(value=2, min=1, max=6, description="refine best", style=_S,
+                                          layout=W.Layout(width="200px"),
+                                          tooltip="how many of the screened tilt starts are refined (the best result "
+                                                  "is kept); the screening alone picks the right one in ~2 of 3 "
+                                                  "cases")
         self.w_depth_sigma = W.FloatText(value=10.0, description="layer smoothness σ (pm)", style=_S,
                                          layout=W.Layout(width="260px"),
                                          tooltip="Ti displacements of neighbouring depth layers are pulled towards "
@@ -1407,6 +1429,7 @@ class App:
             W.HBox([self.w_sc_n, self.w_sc_layers, self.w_sc_sig, self.w_sc_it]),
             W.HBox([self.w_sc_nocentral, self.w_sc_go]),
             W.HBox([self.w_pt_it, self.w_pt_strain, self.w_pt_go]),
+            W.HBox([self.w_pt_exp, self.w_pt_tstart, self.w_pt_toff, self.w_pt_ttop]),
             W.HBox([self.w_depth_sigma, W.HTML("<small>applies to all multi-layer fits (steps 7, 8, depth "
                                                "fits); GPU runs of the whole field of view: tab 5</small>")]),
             self.w_ly_info,
@@ -2508,6 +2531,11 @@ class App:
                                     f"{c1:.2f} (self.sample_model, self.sample_results)")
         self.job.run(work)
 
+    def _tilt_start_options(self):
+        d = float(self.w_pt_toff.value or 0.0)
+        return dict(tilt_starts=self.w_pt_tstart.value, tilt_offsets=((d, 0.0), (-d, 0.0)) if d else (),
+                    tilt_refine_top=int(self.w_pt_ttop.value))
+
     def _ptycho_refine(self):
         def work():
             if self.sample_model is None:
@@ -2524,8 +2552,9 @@ class App:
                                       alpha_mrad=self.cal.radius_px * self.cal.mrad_per_px)
             opt = ptm.PtychoOptions(iterations=self.w_pt_it.value, exclude_central=self.w_sc_nocentral.value,
                                     sigma_tilt_cells=self.w_sc_sig.value, refine_strain=self.w_pt_strain.value,
-                                    sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)))
-            exp = scm.ExperimentInterpolator(self.ds, self.cal, model)
+                                    sigma_depth_pm=max(0.0, float(self.w_depth_sigma.value or 0.0)),
+                                    **self._tilt_start_options())
+            exp = scm.ExperimentInterpolator(self.ds, self.cal, model, mode=self.w_pt_exp.value)
             ref = ptm.PtychoRefiner(sim, sm, exp, model, opt)
             roi = self._roi(self.w_roi.value, self.ds.scan_shape) or sm.info.get("roi")
             cells = sorted(sm.cells_in(roi))
@@ -2940,6 +2969,38 @@ class App:
         self.w_g_margin = it(5, 1, 20, "margin (columns)")
         # 3 schedule
         self.w_g_fine = it(10, 1, 200, "epochs, finest grid")
+        self.w_g_mode = W.Dropdown(options=[("spline: start values, coarse cubic-spline field, then every column",
+                                             "spline"),
+                                            ("direct: start values from line segments, then every column", "direct"),
+                                            ("coarse to fine: lines, halves, quarters, ... then columns",
+                                             "coarse_to_fine")], value="spline", description="schedule",
+                                   style=_S, layout=W.Layout(width="560px"))
+        # spline stage (mode "spline"): Ti displacements and tilt as cubic B-splines on coarse control grids
+        self.w_g_spl_ep = it(4, 0, 50, "spline epochs")
+        self.w_g_spl_hy = fl(3.0, "control spacing ⊥ layers (cells)",
+                             tip="Ti control points along the growth direction; 3 cells resolves a 12-cell "
+                                 "BaTiO3 layer (vortex ≈ 3.5 nm, Hevelke et al. 2026)")
+        self.w_g_spl_hx = fl(4.0, "control spacing ∥ layers (cells)",
+                             tip="along the layers; 4 cells = 1.6 nm, ≈ 4 control points per vortex period "
+                                 "(6.5–7 nm)")
+        self.w_g_spl_dk = it(0, 0, 16, "control values along the beam", tip="0: one per depth layer")
+        self.w_g_spl_it = it(6, 1, 50, "iterations per tile")
+        self.w_g_spl_st = fl(3.0, "patterns per control point",
+                             tip="random patterns per visit, new draw every epoch; density = this × the control-"
+                                 "point density, at most one per unit cell")
+        self.w_g_tlen = fl(7.0, "tilt length (nm)", tip="tilt variations on shorter length scales are penalized "
+                                                         "(default: the vortex period of Hevelke et al., ≈ 7 nm)")
+        self.w_g_tsig = fl(0.2, "σ short-scale tilt (mrad)", tip="tolerance of the high-pass part of the tilt; "
+                                                                  "smaller = stiffer")
+        self.w_g_ftilt = W.Checkbox(value=False, description="refine the tilt per column in the final epochs",
+                                    indent=False, layout=W.Layout(width="360px"))
+        self.w_g_startseg = W.Dropdown(options=[("1 (whole lines)", 0), ("2", 1), ("4", 2), ("8", 3), ("16", 4)],
+                                       value=2, description="start: segments per line", style=_S,
+                                       layout=W.Layout(width="300px"))
+        self.w_g_tdeg = W.Dropdown(options=[("gradient (plane)", 1), ("quadratic", 2), ("constant", 0)], value=1,
+                                   description="start tilt", style=_S, layout=W.Layout(width="300px"))
+        self.w_g_tsmooth = fl(3.0, "start thickness smoothing (cells)")
+        self.w_g_tsteps = it(3, 1, 20, "thickness steps per visit (cells)")
         self.w_g_seg = it(1, 1, 64, "finest segment (columns)")
         self.w_g_itc = it(4, 1, 50, "iterations, segments")
         self.w_g_itf = it(4, 1, 50, "iterations, columns")
@@ -2978,7 +3039,8 @@ class App:
         self.w_g_spv = fl(8.9, "s per column (one GPU)", tip="for the time estimate (A100: 8.9 s)")
         self.w_g_info = W.HTML()
         for w in (self.w_g_nodes, self.w_g_gpn, self.w_g_tpg, self.w_g_spv, self.w_g_fine, self.w_g_maxn,
-                  self.w_g_time):
+                  self.w_g_time, self.w_pt_tstart, self.w_pt_ttop, self.w_g_mode, self.w_g_spl_ep, self.w_g_spl_st,
+                  self.w_g_ftilt):
             w.observe(lambda ch: self._g_estimate(), names="value")
         # 6 NOMAD
         self.w_g_target = W.Dropdown(options=[("project of the data set", "data"), ("project chosen in tab 1",
@@ -3009,7 +3071,11 @@ class App:
             self.w_g_check,
             sec("2 Sample model"), W.HBox([self.w_g_region, self.w_g_init]),
             W.HBox([self.w_g_t0, self.w_g_layers, self.w_g_nsc, self.w_g_margin]),
-            sec("3 Epochs"), W.HBox([self.w_g_fine, self.w_g_seg, self.w_g_itc, self.w_g_itf]),
+            sec("3 Epochs"), self.w_g_mode, W.HBox([self.w_g_startseg, self.w_g_tdeg, self.w_g_tsmooth]),
+            W.HBox([self.w_g_fine, self.w_g_seg, self.w_g_itc, self.w_g_itf]),
+            W.HBox([self.w_g_spl_ep, self.w_g_spl_hy, self.w_g_spl_hx, self.w_g_spl_dk]),
+            W.HBox([self.w_g_spl_it, self.w_g_spl_st, self.w_g_tlen, self.w_g_tsig]), self.w_g_ftilt,
+            W.HBox([self.w_pt_exp, self.w_pt_tstart, self.w_pt_toff, self.w_pt_ttop]), W.HBox([self.w_g_tsteps]),
             W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
             sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
             W.HBox([self.w_g_strain, self.w_g_central]),
@@ -3063,19 +3129,33 @@ class App:
                 msg += f" — <span style='color:#b00020'>more nodes than allowed ({maxn})</span>"
             if n_cols:
                 spv = float(self.w_g_spv.value or 0)
+                spline = self.w_g_mode.value == "spline"
+                spv0 = spv
+                if self.w_pt_tstart.value != "none" and (not spline or self.w_g_ftilt.value):
+                    spv *= int(self.w_pt_ttop.value)                # several tilt starts refined per visit
                 hi = n_cols * spv / gpus / 3600                     # one task per GPU effectively
                 lo = hi / max(1, int(self.w_g_tpg.value))           # if the tasks on a GPU overlap fully
                 lim = self._g_hours(self.w_g_time.value)
                 fine = int(self.w_g_fine.value)
                 msg += (f"; ≈ {n_cols:,.0f} columns: one epoch on the finest grid {lo:.1f}–{hi:.1f} h, all "
-                        f"{fine} finest epochs {fine * lo / 24:.1f}–{fine * hi / 24:.1f} days (+ coarse epochs ≈ one "
-                        f"finest epoch)")
+                        f"{fine} finest epochs {fine * lo / 24:.1f}–{fine * hi / 24:.1f} days (+ "
+                        + ("a short start epoch" if self.w_g_mode.value == "direct" else
+                           "coarse epochs ≈ one finest epoch" if not spline else
+                           f"a short start epoch and {int(self.w_g_spl_ep.value)} spline epochs ≈ "
+                           f"{self._g_spline_days(n_cols, spv0, gpus):.1f} days")
+                        + ")")
                 if hi > lim:
                     msg += (f" — <span style='color:#b00020'>an epoch may need more than the time limit "
                             f"({lim:.0f} h): it is continued by the next job (./submit.sh)</span>")
             self.w_g_info.value = f"<small>{msg}</small>"
         except Exception:  # noqa: BLE001
             self.w_g_info.value = ""
+
+    def _g_spline_days(self, n_cols, spv, gpus):
+        """Spline epochs: random patterns (density × control-point density), each ≈ one column visit."""
+        frac = min(1.0, float(self.w_g_spl_st.value or 0) / max(1.0, float(self.w_g_spl_hy.value) *
+                                                                  float(self.w_g_spl_hx.value)))
+        return int(self.w_g_spl_ep.value) * n_cols * frac * spv / gpus / 3600 / 24
 
     def _g_data_location(self):
         """(url, upload_id, path) of the data set in NOMAD, or None."""
@@ -3194,12 +3274,20 @@ class App:
                                     sigma_tilt_cells=float(self.w_g_sigt.value),
                                     sigma_tilt_prior=float(self.w_g_tprior.value),
                                     refine_strain=self.w_g_strain.value, configurations=int(self.w_g_conf.value),
-                                    sigma_depth_pm=max(0.0, float(self.w_g_sdepth.value or 0.0)))
+                                    sigma_depth_pm=max(0.0, float(self.w_g_sdepth.value or 0.0)),
+                                    thickness_steps=int(self.w_g_tsteps.value), **self._tilt_start_options())
             per = float(self.w_g_period.value or 0.0)
             sch = dict(finest_epochs=int(self.w_g_fine.value), finest_segment=int(self.w_g_seg.value),
                        iterations_coarse=int(self.w_g_itc.value), material_test=self.w_g_mtest.value,
                        classify=self.w_g_classify.value, intermix_cells=float(self.w_g_mix.value),
-                       layer_period_nm=per if per > 0 else None)
+                       layer_period_nm=per if per > 0 else None, mode=self.w_g_mode.value,
+                       start_level=int(self.w_g_startseg.value), start_tilt_degree=int(self.w_g_tdeg.value),
+                       start_smooth_cells=float(self.w_g_tsmooth.value or 0.0), start_uw="zero",
+                       spline_epochs=int(self.w_g_spl_ep.value),
+                       spline_spacing_cells=[float(self.w_g_spl_hy.value), float(self.w_g_spl_hx.value)],
+                       spline_depth_knots=int(self.w_g_spl_dk.value), spline_iterations=int(self.w_g_spl_it.value),
+                       spline_density=float(self.w_g_spl_st.value), tilt_length_nm=float(self.w_g_tlen.value),
+                       tilt_sigma_mrad=float(self.w_g_tsig.value), final_refine_tilt=bool(self.w_g_ftilt.value))
             sl = self._g_slurm()
             name = sl["job_name"]
             folder = "/".join(s for s in (self.w_g_folder.value.strip().strip("/"), name) if s)
@@ -3216,7 +3304,7 @@ class App:
                                     region, sim, opt, sch, sl, email=self.w_g_email.value.strip() or None,
                                     dataset_name=os.path.basename(data_path),
                                     seconds_per_visit=float(self.w_g_spv.value or 0) or None, nomad=nomad,
-                                    total_counts_map=cnt, with_code=True)
+                                    total_counts_map=cnt, with_code=True, experiment=self.w_pt_exp.value)
             t0 = time.time()
 
             def prog(sent, total):

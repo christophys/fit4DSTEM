@@ -1,4 +1,5 @@
 import json
+import os
 
 import numpy as np
 
@@ -86,3 +87,104 @@ def test_status_for_the_slurm_mail(tmp_path):
     assert "scontrol update JobId=$SLURM_JOB_ID" in script and "trap on_error ERR" in script
     assert subprocess.run(["bash", "-n"], input=script.encode()).returncode == 0
     assert subprocess.run(["bash", "-n"], input=hj.SUBMIT_SH.format(**fmt).encode()).returncode == 0
+
+
+def test_direct_plan_and_start_values():
+    m = _model()
+    region = (5, 35, 5, 55)
+    cfg = dict(region=region, schedule=dict(mode="direct", start_level=2, finest_epochs=3,
+                                            start_smooth_cells=1.0, start_tilt_degree=1),
+               simulator=dict(materials=["BaTiO3", "SrTiO3"]))
+    P = hj.plan(cfg, m)
+    assert [p["kind"] for p in P] == ["lines", "finest", "finest", "finest"]
+    lines = hj.lines_in(m, region)
+    segs = hj.segments(lines, 2)
+    assert P[0]["n_segments"] == len(segs) and max(len(c) for _j, c in hj.segments(lines, 99)) == 1
+    # segment records: thickness 60 + 0.5 j, tilt = gradient (0.02 j, -0.03 i) + 1 outlier
+    recs = {}
+    for k, (j, cols) in enumerate(segs):
+        ic = 0.5 * (cols[0] + cols[-1])
+        tilt = [0.02 * j + 1.0, -0.03 * ic]
+        if k == 3:
+            tilt = [9.0, 9.0]
+        recs[f"{j}:{cols[0]}"] = dict(kind="lines", j=j, cols=list(cols), t_nm=60 + 0.5 * j, tilt=tilt,
+                                      uw=[[5, 5]] * 3, strain=[0, 0, 0])
+    m.uw[:] = 7.0
+    hj.start_values(cfg, m, recs, log=lambda s: None)
+    J, I = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+    assert np.allclose(m.tilt[..., 0], 0.02 * J + 1.0, atol=0.05) and np.allclose(m.tilt[..., 1], -0.03 * I,
+                                                                                   atol=0.05)
+    jj = slice(8, 20)
+    assert np.allclose(m.t_nm[jj, 10], 60 + 0.5 * np.arange(8, 20), atol=0.3)
+    assert np.all(m.uw == 0)
+
+
+def test_experiment_nearest_frame():
+    import types
+    from fit4dstem import supercell as sc
+    frames = {}
+
+    class DS:
+        scan_shape = (10, 10)
+
+        def frame(self, y, x):
+            frames[(y, x)] = frames.get((y, x), 0) + 1
+            return np.full((4, 4), 10.0 * y + x)
+    cal = types.SimpleNamespace(centre_map=np.zeros((10, 10, 2)), G_map=np.tile(np.eye(2), (10, 10, 1, 1)))
+    got = []
+    import fit4dstem.fitting as fm
+    orig = fm.reduce_frame
+    fm.reduce_frame = lambda f, c, G, model: got.append(float(f[0, 0])) or f
+    try:
+        ex = sc.ExperimentInterpolator(DS(), cal, None, mode="nearest")
+        ex.reduced(3.4, 6.6)
+        assert got[-1] == 37.0 and ex.offset(3.4, 6.6) == (-0.3999999999999999, 0.40000000000000036) or \
+            np.allclose(ex.offset(3.4, 6.6), (-0.4, 0.4))
+        ei = sc.ExperimentInterpolator(DS(), cal, None)
+        ei.reduced(3.5, 6.0)
+        assert np.isclose(got[-1], 0.5 * 36 + 0.5 * 46) and ei.offset(3.5, 6.0) == (0.0, 0.0)
+    finally:
+        fm.reduce_frame = orig
+
+
+def test_spline_plan_state_and_merge(tmp_path):
+    from fit4dstem import hpc, splinefit as sf
+    m = _model()
+    region = (5, 35, 5, 55)
+    sch = dict(mode="spline", start_level=2, spline_epochs=2, finest_epochs=2, spline_spacings=[[3, 4], [2, 2]],
+               tilt_length_nm=7.0)
+    cfg = dict(region=region, schedule=sch, simulator=dict(materials=["BaTiO3", "SrTiO3"]), options={},
+               model="model.npz")
+    cfg["_dir"] = str(tmp_path)
+    P = hj.plan(cfg, m)
+    assert [p["kind"] for p in P] == ["lines", "spline", "spline", "finest", "finest"]
+    assert P[1]["label"] == "B1_spline3x4" and P[2]["label"] == "B2_spline2x2"
+    nfin = P[-1]["n_segments"]
+    assert P[1]["n_segments"] == round(nfin / 4) and P[2]["n_segments"] == round(nfin * 0.75)
+    # first spline epoch: control points fitted to the start model (zero displacements, gradient tilt)
+    m.uw[:] = 0.0
+    J, I = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+    m.tilt = np.stack([0.02 * J + 1.0, -0.03 * I], -1)
+    sp = hj.spline_model(cfg, m, 2, 0)
+    assert np.allclose(sp.tilt(), m.tilt, atol=1e-6) and np.allclose(sp.uw(), 0)
+    # a tile record moves the displacement field; merge writes the spline state and the evaluated model
+    os.makedirs(tmp_path / "models", exist_ok=True)
+    os.makedirs(tmp_path / "updates", exist_ok=True)
+    hpc.save_model(hpc.model_path(cfg, 1), m)
+    t = next(iter(sp.tiles([(j, i) for j in range(m.shape[0]) for i in range(m.shape[1])]).values()))
+    Ci = np.array(t["C_idx"])
+    rec = dict(key="tile0:0", kind="spline", j=0, cols=[0], C_idx=Ci.tolist(),
+               C=np.full((len(Ci), sp.C.shape[2], 2), 5.0).tolist(), T_idx=[], T=[], chi2=1.0, chi2_start=2.0)
+    with open(tmp_path / "updates" / "e2_p0_t0_local.jsonl", "w") as f:
+        f.write(json.dumps(rec) + "\n")
+    hj.merge(cfg, 2, 0, log=lambda s: None)
+    hj.merge(cfg, 2, 1, log=lambda s: None)
+    m2 = hpc.load_model(hpc.model_path(cfg, 2))
+    assert np.abs(m2.uw).max() > 1.0 and np.allclose(m2.tilt, m.tilt, atol=1e-6)
+    assert os.path.exists(tmp_path / "models" / "spline_e2.npz")
+    sp2 = hj.spline_model(cfg, m2, 2, 1)
+    assert np.allclose(sp2.uw(), m2.uw)
+    # epoch 3 has a different spacing: refitted to the model of epoch 2
+    sp3 = hj.spline_model(cfg, m2, 3, 0)
+    assert sp3.C.shape != sp2.C.shape and isinstance(sp3, sf.SplineModel)
+    assert np.sqrt(np.mean((sp3.uw() - m2.uw) ** 2)) < 0.2 * np.sqrt(np.mean(m2.uw ** 2))

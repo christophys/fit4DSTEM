@@ -159,3 +159,61 @@ def test_gpu_backend_code_path(monkeypatch):
                               5, grad=True))
     assert np.isclose(out[0][0], out[1][0], rtol=1e-5)
     assert np.allclose(out[0][2], out[1][2], rtol=1e-3) and np.allclose(out[0][3], out[1][3], rtol=1e-3, atol=1e-6)
+
+
+def _data(sim, red, model, sm, uw, tilt, n_cells=7, offset=(0.0, 0.0)):
+    strain = np.zeros((3, 3, 3))
+    G = sim.grid(strain[1, 1])
+    ts = [[sim.layer(G, sim.atoms(sm.sto, strain, uw[:, :, L], strain[1, 1]))[1]] for L in range(sm.n_layers)]
+    Psi, _, _ = sim.forward(G, ts, pt.layer_sizes(n_cells, sm.n_layers), -np.asarray(tilt) * 1e-3 / sim.lam,
+                            (1.5 * sim.Lref[0] + offset[0], 1.5 * sim.Lref[1] + offset[1]))
+    I, _ = sim.render(Psi, G, red, model, (0, 0, 0))
+    return 1e4 * I + 5.0
+
+
+def test_probe_offset_in_the_forward_model():
+    sim, R, red, model, sm = _setup()
+    rng = np.random.default_rng(2)
+    uw = rng.normal(0, 15, (3, 3, 2, 2))
+    red.y = _data(sim, red, model, sm, uw, (0.5, -1.0), offset=(0.6, -0.4))
+    sel = np.ones(len(red.y), bool)
+    st = np.zeros((3, 3, 3))
+    l_off = R.evaluate(1, 1, red, sel, np.array([0.5, -1.0]), uw, st, 7, grad=False, offset=(0.6, -0.4))[0]
+    l_0 = R.evaluate(1, 1, red, sel, np.array([0.5, -1.0]), uw, st, 7, grad=False)[0]
+    assert l_off < 1e-6 * len(red.y) < l_0
+
+
+def test_tilt_starts_find_the_mirror_solution():
+    """Data with tilt x = +2 mrad; the model starts at the mirror image (tilt x = -2, u reversed).  The L-BFGS
+    step is bounded (tilt_bound 1 mrad), so only the mirror start reaches the right solution."""
+    sim, R, red, model, sm = _setup()
+    rng = np.random.default_rng(3)
+    uw_true = np.zeros((3, 3, 2, 2))
+    uw_true[..., 0] = 12.0
+    uw_true += rng.normal(0, 2, uw_true.shape)
+    tilt_true = np.array([2.0, -1.0])
+    sm.sto = np.zeros((3, 3), bool)
+    red.y = _data(sim, red, model, sm, uw_true, tilt_true)
+    red.B = None
+
+    def model_state():
+        m = types.SimpleNamespace(**vars(sm))
+        m.shape = (3, 3)
+        m.uw = uw_true * np.array([-1.0, 1.0])
+        m.tilt = np.tile(tilt_true * np.array([-1.0, 1.0]), (3, 3, 1))
+        m.strain = np.zeros((3, 3, 3))
+        m.t_nm = np.full((3, 3), 7 * sim.Lz / 10)
+        m.x_sr = np.zeros((3, 3))
+        m.angle_deg, m.d = 0.0, 1.0
+        m.scan_position = lambda j, i: (float(j), float(i))
+        return m
+    out = {}
+    for mode in ("none", "mirror_x"):
+        R.sm = model_state()
+        R.exp = types.SimpleNamespace(reduced=lambda Y, X: red, offset=lambda Y, X: (0.0, 0.0))
+        R.opt = pt.PtychoOptions(iterations=8, refine_thickness=False, refine_strain=False, tilt_starts=mode,
+                                 sigma_tilt_cells=0.3)
+        out[mode] = R.refine(1, 1)
+    assert out["mirror_x"]["tilt_start"] == "mirror_x" and abs(out["mirror_x"]["tilt"][0] - 2.0) < 0.3
+    # the mirror image (-tilt x, -u) reproduces the data almost as well: only the better start finds the truth
+    assert out["none"]["tilt"][0] < 0 and out["mirror_x"]["chi2"] < out["none"]["chi2"]

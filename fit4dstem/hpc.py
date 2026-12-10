@@ -129,7 +129,7 @@ def setup(cfg, model_path, local_rank=0):
                              alpha_mrad=s["alpha_mrad"], backend=backend)
     sm = load_model(model_path)
     opt = pt.PtychoOptions(**cfg["options"])
-    exp = sc.ExperimentInterpolator(ds, cal, model)
+    exp = sc.ExperimentInterpolator(ds, cal, model, mode=cfg.get("experiment", "interpolate"))
     return sm, pt.PtychoRefiner(sim, sm, exp, model, opt)
 
 

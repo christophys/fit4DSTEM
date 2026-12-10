@@ -300,11 +300,24 @@ def cells_per_layer(t_nm, n_layers, Lz_A):
 # ---------------------------------------------------------------------------------------------- experiment
 class ExperimentInterpolator:
     """Experimental pattern at an arbitrary scan position: bilinear interpolation of the 4 nearest probe positions
-    (frames, descan centres and lattices)."""
+    (frames, descan centres and lattices), or (mode "nearest") the measured frame closest to it -- then the
+    simulation places the probe at that frame's position (:meth:`offset`)."""
 
-    def __init__(self, ds, cal, model):
+    def __init__(self, ds, cal, model, mode="interpolate"):
         self.ds, self.cal, self.model = ds, cal, model
+        self.mode = mode
         self.cache = {}
+
+    def nearest(self, Y, X):
+        sy, sx = self.ds.scan_shape
+        return int(np.clip(np.rint(Y), 0, sy - 1)), int(np.clip(np.rint(X), 0, sx - 1))
+
+    def offset(self, Y, X):
+        """Scan offset (dY, dX) px of the pattern used from the requested position (0 when interpolating)."""
+        if self.mode != "nearest":
+            return 0.0, 0.0
+        yn, xn = self.nearest(Y, X)
+        return float(yn - Y), float(xn - X)
 
     def _frame(self, y, x):
         k = (int(y), int(x))
@@ -316,6 +329,10 @@ class ExperimentInterpolator:
         return f
 
     def reduced(self, Y, X):
+        if self.mode == "nearest":
+            yn, xn = self.nearest(Y, X)
+            return fm.reduce_frame(self._frame(yn, xn), self.cal.centre_map[yn, xn], self.cal.G_map[yn, xn],
+                                   self.model)
         sy, sx = self.ds.scan_shape
         Y = float(np.clip(Y, 0, sy - 1 - 1e-9))
         X = float(np.clip(X, 0, sx - 1 - 1e-9))
