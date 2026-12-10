@@ -2830,10 +2830,31 @@ class App:
         self.w_g_margin = it(5, 1, 20, "margin (columns)")
         # 3 schedule
         self.w_g_fine = it(10, 1, 200, "epochs, finest grid")
-        self.w_g_mode = W.Dropdown(options=[("direct: start values from line segments, then every column", "direct"),
+        self.w_g_mode = W.Dropdown(options=[("spline: start values, coarse cubic-spline field, then every column",
+                                             "spline"),
+                                            ("direct: start values from line segments, then every column", "direct"),
                                             ("coarse to fine: lines, halves, quarters, ... then columns",
-                                             "coarse_to_fine")], value="direct", description="schedule",
+                                             "coarse_to_fine")], value="spline", description="schedule",
                                    style=_S, layout=W.Layout(width="560px"))
+        # spline stage (mode "spline"): Ti displacements and tilt as cubic B-splines on coarse control grids
+        self.w_g_spl_ep = it(4, 0, 50, "spline epochs")
+        self.w_g_spl_hy = fl(3.0, "control spacing ⊥ layers (cells)",
+                             tip="Ti control points along the growth direction; 3 cells resolves a 12-cell "
+                                 "BaTiO3 layer (vortex ≈ 3.5 nm, Hevelke et al. 2026)")
+        self.w_g_spl_hx = fl(4.0, "control spacing ∥ layers (cells)",
+                             tip="along the layers; 4 cells = 1.6 nm, ≈ 4 control points per vortex period "
+                                 "(6.5–7 nm)")
+        self.w_g_spl_dk = it(0, 0, 16, "control values along the beam", tip="0: one per depth layer")
+        self.w_g_spl_it = it(6, 1, 50, "iterations per tile")
+        self.w_g_spl_st = fl(3.0, "patterns per control point",
+                             tip="random patterns per visit, new draw every epoch; density = this × the control-"
+                                 "point density, at most one per unit cell")
+        self.w_g_tlen = fl(7.0, "tilt length (nm)", tip="tilt variations on shorter length scales are penalized "
+                                                         "(default: the vortex period of Hevelke et al., ≈ 7 nm)")
+        self.w_g_tsig = fl(0.2, "σ short-scale tilt (mrad)", tip="tolerance of the high-pass part of the tilt; "
+                                                                  "smaller = stiffer")
+        self.w_g_ftilt = W.Checkbox(value=False, description="refine the tilt per column in the final epochs",
+                                    indent=False, layout=W.Layout(width="360px"))
         self.w_g_startseg = W.Dropdown(options=[("1 (whole lines)", 0), ("2", 1), ("4", 2), ("8", 3), ("16", 4)],
                                        value=2, description="start: segments per line", style=_S,
                                        layout=W.Layout(width="300px"))
@@ -2879,7 +2900,8 @@ class App:
         self.w_g_spv = fl(8.9, "s per column (one GPU)", tip="for the time estimate (A100: 8.9 s)")
         self.w_g_info = W.HTML()
         for w in (self.w_g_nodes, self.w_g_gpn, self.w_g_tpg, self.w_g_spv, self.w_g_fine, self.w_g_maxn,
-                  self.w_g_time, self.w_pt_tstart, self.w_pt_ttop, self.w_g_mode):
+                  self.w_g_time, self.w_pt_tstart, self.w_pt_ttop, self.w_g_mode, self.w_g_spl_ep, self.w_g_spl_st,
+                  self.w_g_ftilt):
             w.observe(lambda ch: self._g_estimate(), names="value")
         # 6 NOMAD
         self.w_g_target = W.Dropdown(options=[("project of the data set", "data"), ("project chosen in tab 1",
@@ -2912,6 +2934,8 @@ class App:
             W.HBox([self.w_g_t0, self.w_g_layers, self.w_g_nsc, self.w_g_margin]),
             sec("3 Epochs"), self.w_g_mode, W.HBox([self.w_g_startseg, self.w_g_tdeg, self.w_g_tsmooth]),
             W.HBox([self.w_g_fine, self.w_g_seg, self.w_g_itc, self.w_g_itf]),
+            W.HBox([self.w_g_spl_ep, self.w_g_spl_hy, self.w_g_spl_hx, self.w_g_spl_dk]),
+            W.HBox([self.w_g_spl_it, self.w_g_spl_st, self.w_g_tlen, self.w_g_tsig]), self.w_g_ftilt,
             W.HBox([self.w_pt_exp, self.w_pt_tstart, self.w_pt_toff, self.w_pt_ttop]), W.HBox([self.w_g_tsteps]),
             W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
             sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
@@ -2966,8 +2990,10 @@ class App:
                 msg += f" — <span style='color:#b00020'>more nodes than allowed ({maxn})</span>"
             if n_cols:
                 spv = float(self.w_g_spv.value or 0)
-                if self.w_pt_tstart.value != "none":               # several tilt starts refined per visit
-                    spv *= int(self.w_pt_ttop.value)
+                spline = self.w_g_mode.value == "spline"
+                spv0 = spv
+                if self.w_pt_tstart.value != "none" and (not spline or self.w_g_ftilt.value):
+                    spv *= int(self.w_pt_ttop.value)                # several tilt starts refined per visit
                 hi = n_cols * spv / gpus / 3600                     # one task per GPU effectively
                 lo = hi / max(1, int(self.w_g_tpg.value))           # if the tasks on a GPU overlap fully
                 lim = self._g_hours(self.w_g_time.value)
@@ -2975,13 +3001,22 @@ class App:
                 msg += (f"; ≈ {n_cols:,.0f} columns: one epoch on the finest grid {lo:.1f}–{hi:.1f} h, all "
                         f"{fine} finest epochs {fine * lo / 24:.1f}–{fine * hi / 24:.1f} days (+ "
                         + ("a short start epoch" if self.w_g_mode.value == "direct" else
-                           "coarse epochs ≈ one finest epoch") + ")")
+                           "coarse epochs ≈ one finest epoch" if not spline else
+                           f"a short start epoch and {int(self.w_g_spl_ep.value)} spline epochs ≈ "
+                           f"{self._g_spline_days(n_cols, spv0, gpus):.1f} days")
+                        + ")")
                 if hi > lim:
                     msg += (f" — <span style='color:#b00020'>an epoch may need more than the time limit "
                             f"({lim:.0f} h): it is continued by the next job (./submit.sh)</span>")
             self.w_g_info.value = f"<small>{msg}</small>"
         except Exception:  # noqa: BLE001
             self.w_g_info.value = ""
+
+    def _g_spline_days(self, n_cols, spv, gpus):
+        """Spline epochs: random patterns (density × control-point density), each ≈ one column visit."""
+        frac = min(1.0, float(self.w_g_spl_st.value or 0) / max(1.0, float(self.w_g_spl_hy.value) *
+                                                                  float(self.w_g_spl_hx.value)))
+        return int(self.w_g_spl_ep.value) * n_cols * frac * spv / gpus / 3600 / 24
 
     def _g_data_location(self):
         """(url, upload_id, path) of the data set in NOMAD, or None."""
@@ -3108,7 +3143,12 @@ class App:
                        classify=self.w_g_classify.value, intermix_cells=float(self.w_g_mix.value),
                        layer_period_nm=per if per > 0 else None, mode=self.w_g_mode.value,
                        start_level=int(self.w_g_startseg.value), start_tilt_degree=int(self.w_g_tdeg.value),
-                       start_smooth_cells=float(self.w_g_tsmooth.value or 0.0), start_uw="zero")
+                       start_smooth_cells=float(self.w_g_tsmooth.value or 0.0), start_uw="zero",
+                       spline_epochs=int(self.w_g_spl_ep.value),
+                       spline_spacing_cells=[float(self.w_g_spl_hy.value), float(self.w_g_spl_hx.value)],
+                       spline_depth_knots=int(self.w_g_spl_dk.value), spline_iterations=int(self.w_g_spl_it.value),
+                       spline_density=float(self.w_g_spl_st.value), tilt_length_nm=float(self.w_g_tlen.value),
+                       tilt_sigma_mrad=float(self.w_g_tsig.value), final_refine_tilt=bool(self.w_g_ftilt.value))
             sl = self._g_slurm()
             name = sl["job_name"]
             folder = "/".join(s for s in (self.w_g_folder.value.strip().strip("/"), name) if s)
