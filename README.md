@@ -332,6 +332,13 @@ schedule; when the spacing changes, the new control points are least-squares fit
 The final epochs (`finest_epochs`) refine Ti displacements and strain per unit cell starting from the spline
 values, with the tilt kept fixed (`final_refine_tilt` = False, no tilt starts needed).
 
+Test on Image-21 (CPU; one BaTiO3 layer with its SrTiO3 borders, 14 lines × 18 columns): start = perfect
+crystal, smoothed epoch-16 thickness, plane tilt; one visit (6 L-BFGS iterations, 24 patterns, 64 Ti + 56 tilt
+control points). Median χ² of 30 columns **not** used in the fit: 12.90 (start) → 11.56, against 11.21 after
+16 per-cell epochs of the old schedule -- 80 % of the gain after one visit. The spline field is a smooth,
+rotating displacement pattern (rms 5.6 pm) and the tilt stays smooth (rms variation 0.1 mrad, vs 1–1.6 mrad in
+epoch 16, where tilt and u compensated each other).
+
 Literature behind the procedure: free-form deformations with cubic B-spline control grids and a
 coarse-to-fine control-point hierarchy (Rueckert et al., IEEE TMI 18, 712 (1999); Schnabel et al., MICCAI
 2001; multilevel B-splines: Lee, Wolberg & Shin, IEEE TVCG 3, 228 (1997)) -- the control spacing sets the
