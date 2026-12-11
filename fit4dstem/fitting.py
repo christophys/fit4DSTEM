@@ -97,9 +97,16 @@ class DetectorModel:
         rr = r + self.edge_factor * max(cal.edge_px, 0.5) + 1.5
         ny, nx = cal.det_shape
         inside = (p[:, 0] > -rr) & (p[:, 1] > -rr) & (p[:, 0] < ny - 1 + rr) & (p[:, 1] < nx - 1 + rr)
+        inside &= np.isfinite(p).all(1)
+        if not inside.any():
+            raise ValueError("no disc on the detector: the lattice (centre, G) of this pattern is not finite or off "
+                             "the detector -- check the calibration maps (tab 2) at this position")
         tree = cKDTree(p[inside])
         if pix is None:
-            d, j = tree.query(self.Uflat, k=1, distance_upper_bound=rr)
+            fin = np.isfinite(self.Uflat).all(1)
+            d = np.full(len(self.Uflat), np.inf)
+            j = np.zeros(len(self.Uflat), int)
+            d[fin], j[fin] = tree.query(self.Uflat[fin], k=1, distance_upper_bound=rr)
             ok = np.isfinite(d)
             pix = np.nonzero(ok)[0]
             gi = np.nonzero(inside)[0][j[ok]]
@@ -1158,6 +1165,9 @@ def refine_distortion(fitter_factory, cal, frames, lattices, params, order=None,
         fitter = fitter_factory()
         lattices = [(c, G) for c, G in lat]
         if log:
+            fold = D.check_invertible(cal.det_shape)
             log(f"model-based distortion {it + 1}: rms {rms:.3f} px, non-linear part up to "
-                f"{D.magnitude(cal.det_shape):.2f} px")
+                f"{D.magnitude(cal.det_shape):.2f} px"
+                + ("" if fold < 0.5 else f"; WARNING: not one-to-one on the whole detector (inverse off by up to "
+                   f"{fold:.1f} px near the edges) -- use a lower distortion order"))
     return cal.distortion, lattices

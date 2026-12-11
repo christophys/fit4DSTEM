@@ -233,14 +233,79 @@ class Distortion:
         B = self.basis(u)
         return u + np.stack([B @ self.cy, B @ self.cx], 1)
 
-    def inverse(self, q, n_iter=30):
+    def jacobian(self, u):
+        """d q / d u (n, 2, 2) of the forward map."""
+        u = np.asarray(u, float).reshape(-1, 2)
+        J = np.tile(np.eye(2), (len(u), 1, 1))
+        if self.order < 2 or len(self.cy) == 0:
+            return J
+        s = (u - np.asarray(self.x0)) / self.scale
+        dy = np.zeros((len(u), len(self.cy)))
+        dx = np.zeros_like(dy)
+        for n, (i, j) in enumerate(self.terms()):
+            if i:
+                dy[:, n] = i * s[:, 0] ** (i - 1) * s[:, 1] ** j
+            if j:
+                dx[:, n] = j * s[:, 0] ** i * s[:, 1] ** (j - 1)
+        dy /= self.scale
+        dx /= self.scale
+        J[:, 0, 0] += dy @ self.cy
+        J[:, 0, 1] += dx @ self.cy
+        J[:, 1, 0] += dy @ self.cx
+        J[:, 1, 1] += dx @ self.cx
+        return J
+
+    def inverse(self, q, n_iter=40, tol=1e-6):
+        """u with forward(u) = q: damped Newton iteration from u = q (the plain fixed-point iteration
+        u <- q - D(u) diverges where the distortion changes by more than one pixel per pixel, e.g. at the detector
+        corners of a refined high-order polynomial, and produced inf / nan).  Points where the iteration does not
+        converge keep their best finite estimate; the result is always finite."""
         q = np.asarray(q, float).reshape(-1, 2)
         if self.order < 2 or len(self.cy) == 0:
             return q.copy()
         u = q.copy()
+        r = self.forward(u) - q
+        err = np.hypot(r[:, 0], r[:, 1])
         for _ in range(n_iter):
-            u = q - (self.forward(u) - u)
+            act = err > tol
+            if not act.any():
+                break
+            J = self.jacobian(u[act])
+            det = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+            ok = np.abs(det) > 1e-6
+            step = -r[act]                                 # fallback: fixed-point step
+            inv = np.zeros_like(J)
+            inv[ok, 0, 0], inv[ok, 1, 1] = J[ok, 1, 1] / det[ok], J[ok, 0, 0] / det[ok]
+            inv[ok, 0, 1], inv[ok, 1, 0] = -J[ok, 0, 1] / det[ok], -J[ok, 1, 0] / det[ok]
+            step[ok] = -np.einsum("nij,nj->ni", inv[ok], r[act][ok])
+            # damping: at most 10 px per step, halve until the residual decreases
+            nrm = np.hypot(step[:, 0], step[:, 1])
+            step *= np.minimum(1.0, 10.0 / np.maximum(nrm, 1e-12))[:, None]
+            idx = np.nonzero(act)[0]
+            lam = np.ones(len(idx))
+            for _ls in range(8):
+                un = u[idx] + lam[:, None] * step
+                rn = self.forward(un) - q[idx]
+                en = np.hypot(rn[:, 0], rn[:, 1])
+                better = np.isfinite(en) & (en < err[idx])
+                u[idx[better]], r[idx[better]], err[idx[better]] = un[better], rn[better], en[better]
+                if better.all():
+                    break
+                keep = ~better
+                idx, step, lam = idx[keep], step[keep], lam[keep] * 0.5
+                if len(idx) == 0:
+                    break
         return u
+
+    def check_invertible(self, shape, tol=0.05):
+        """Largest residual |forward(inverse(q)) - q| (px) over the detector pixels: > tol means that the polynomial
+        folds over (is not one-to-one) somewhere on the detector, i.e. the distortion fit extrapolates badly."""
+        ny, nx = shape
+        Y, X = np.mgrid[0:ny, 0:nx]
+        q = np.stack([Y.ravel(), X.ravel()], 1).astype(float)
+        u = self.inverse(q)
+        e = np.hypot(*(self.forward(u) - q).T)
+        return float(e.max())
 
     def magnitude(self, shape, n=9, nonlinear=True):
         """Largest displacement (pixels) on a grid over the detector; with ``nonlinear`` the best affine part (which

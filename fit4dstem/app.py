@@ -1923,6 +1923,9 @@ class App:
             iy, ix = self.w_test_y.value, self.w_test_x.value
             f = self.ds.frame(iy, ix)
             c, G = self.cal.centre_map[iy, ix], self.cal.G_map[iy, ix]
+            if not (np.all(np.isfinite(c)) and np.all(np.isfinite(G))):
+                raise ValueError(f"no valid lattice calibration at pattern ({iy}, {ix}) (centre / G map is nan) -- "
+                                 "choose another test pattern or redo the calibration (tab 2)")
             fit = fm.PatternFitter(model, self._options())
             red = fm.reduce_frame(f, c, G, model, self.w_gain.value)
             p, cost, s = fit.fit(red, global_search=True, n_local=3)
