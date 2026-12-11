@@ -8,6 +8,7 @@ and a stop button.  Figures are rendered to PNG (identical everywhere).
 """
 from __future__ import annotations
 
+import glob
 import html
 import json
 import os
@@ -579,6 +580,14 @@ class App:
                                       value="smooth", description="background", style=_S, layout=_L())
         self.w_bg_sigma = W.FloatText(value=6.0, description="smoothing sigma (px)", style=_S, layout=_LS())
         self.w_bg_margin = W.FloatText(value=1.5, description="mask margin (px)", style=_S, layout=_LS())
+        self.w_bg_neg = W.BoundedFloatText(value=0.0, min=0.0, max=1e4, step=0.5,
+                                           description="penalty for negative counts", style=_S, layout=_LS(),
+                                           tooltip="weight of the pixels (also inside the discs) where data - "
+                                                   "background < 0, relative to the free pixels between the discs "
+                                                   "(0 = off; 1-10 typical)")
+        self.w_bg_tol = W.BoundedFloatText(value=1.0, min=0.0, max=10.0, step=0.5,
+                                           description="... beyond (noise σ)", style=_S, layout=_LS(),
+                                           tooltip="only deficits larger than this many Poisson sigmas count")
         self.w_bg_auto = W.Button(description="3 choose sigma (cross-validation)", icon="magic",
                                   layout=W.Layout(width="300px"))
         self.w_bg_auto.on_click(lambda _: self._bg_auto())
@@ -604,8 +613,19 @@ class App:
         self.w_ref_btn = W.Button(description="6 vacuum reference -> descan + deflection", icon="crosshairs",
                                   layout=W.Layout(width="320px"))
         self.w_ref_btn.on_click(lambda _: self._reference())
-        self.w_cal_save = W.Button(description="save calibration", icon="save")
+        self.w_cal_save = W.Button(description="save calibration (here + NOMAD project)", icon="save",
+                                   layout=W.Layout(width="300px"),
+                                   tooltip="complete calibration incl. the beam / lattice maps as <name>.f4dcal.npz; "
+                                           "also stored in the NOMAD project chosen in tab 1")
         self.w_cal_save.on_click(lambda _: self._save_cal())
+        self.w_cal_name = W.Text(value="", placeholder="name (default: data set)", description="name",
+                                 style={"description_width": "45px"}, layout=W.Layout(width="300px"))
+        self.w_cal_list = W.Dropdown(options=[], description="stored", style={"description_width": "55px"},
+                                     layout=W.Layout(width="560px"))
+        self.w_cal_find = W.Button(description="list (NOMAD + here)", icon="refresh", layout=W.Layout(width="180px"))
+        self.w_cal_find.on_click(lambda _: self._list_cal())
+        self.w_cal_load = W.Button(description="load calibration", icon="upload", layout=W.Layout(width="160px"))
+        self.w_cal_load.on_click(lambda _: self._load_cal())
         self.w_cal_info = W.HTML()
         self.w_cal_img1 = self._img("420px")
         self.w_cal_img2 = self._img("420px")
@@ -616,11 +636,13 @@ class App:
             W.HBox([self.w_coarse_n, self.w_r]), self.w_find,
             W.HBox([self.w_dist_order, self.w_gmax]), self.w_dist, self.w_zone_c,
             W.HBox([self.w_bg_method]), W.HBox([self.w_bg_sigma, self.w_bg_margin]),
+            W.HBox([self.w_bg_neg, self.w_bg_tol]),
             W.HBox([self.w_bg_auto, self.w_bg_show, self.w_bg_prev]),
             W.HBox([self.w_maps_coarse, self.w_full]),
             W.HTML("<b>Vacuum reference</b> (descan; frames may be smaller, same pixel size)"),
             W.HBox([self.w_ref_use_ap, self.w_ref_all]), W.HBox([self.w_ref_off, self.w_ref_mode]), self.w_ref_btn,
-            W.HBox([self.w_cal_save]), self.w_cal_info, W.HBox([self.w_cal_img1, self.w_cal_img2]),
+            W.HBox([self.w_cal_save, self.w_cal_name]), W.HBox([self.w_cal_find, self.w_cal_list, self.w_cal_load]),
+            self.w_cal_info, W.HBox([self.w_cal_img1, self.w_cal_img2]),
             self.w_cal_maps])
 
     def _need(self, what):
@@ -796,6 +818,12 @@ class App:
             self._show_cal_info()
         self.job.run(work)
 
+    def _bg_settings(self, cal):
+        cal.bg_method, cal.bg_sigma, cal.bg_margin = self.w_bg_method.value, self.w_bg_sigma.value, \
+            self.w_bg_margin.value
+        cal.bg_neg_penalty = float(self.w_bg_neg.value or 0.0)
+        cal.bg_neg_tolerance = float(self.w_bg_tol.value or 0.0)
+
     def _bg_masks(self):
         cal = self.cal
         meas = self.coarse_meas or [cal.measure(f) for f in self.coarse_frames]
@@ -827,15 +855,23 @@ class App:
         if not self._need("cal"):
             return
         cal = self.cal
-        cal.bg_method, cal.bg_sigma, cal.bg_margin = self.w_bg_method.value, self.w_bg_sigma.value, \
-            self.w_bg_margin.value
+        self._bg_settings(cal)
         i = min(self.w_bg_show.value, len(self.coarse_frames) - 1)
         f = self.coarse_frames[i]
         m = (self.coarse_meas[i] if self.coarse_meas else cal.measure(f))
         B = cal.background(f, m["c"], m["G"])
+        mask = cal.disc_mask(m["c"], m["G"], margin=0.0)
+        nf, nc = calm.negative_fraction(f, B, mask)
+        sig = float(np.mean(((B - f) > max(cal.bg_neg_tolerance, 0) * np.sqrt(np.maximum(B, 1)))[mask]))
         self.w_cal_img1.value = plots.pattern(B, title=f"background of coarse pattern #{i} "
                                                          f"({B.sum() / max(f.sum(), 1):.1%} of the counts)")
-        self.w_cal_img2.value = plots.pattern(np.clip(f - B, 0, None), title="pattern - background")
+        d = f - B
+        self.w_cal_img2.value = plots.pattern(np.clip(d, 0, None), title=(
+            f"pattern - background: negative in {nf:.0%} of the disc pixels ({sig:.0%} by more than "
+            f"{cal.bg_neg_tolerance:g} σ), {nc:.1%} of the disc counts"))
+        self.log(f"background ({cal.bg_method}, σ {cal.bg_sigma:g} px, negative-count penalty "
+                 f"{cal.bg_neg_penalty:g}): {B.sum() / max(f.sum(), 1):.1%} of the counts; data - background < 0 in "
+                 f"{nf:.0%} of the disc pixels ({sig:.0%} beyond {cal.bg_neg_tolerance:g} σ)")
 
     def _coarse_maps(self):
         if not self._need("cal"):
@@ -868,8 +904,7 @@ class App:
         if not self._need("cal"):
             return
         cal = self.cal
-        cal.bg_method, cal.bg_sigma, cal.bg_margin = self.w_bg_method.value, self.w_bg_sigma.value, \
-            self.w_bg_margin.value
+        self._bg_settings(cal)
         if not len(cal.coarse_centres):
             cal.coarse_positions = self.coarse_pos
             meas = [cal.measure(f) for f in self.coarse_frames]
@@ -930,15 +965,120 @@ class App:
         Mm = np.nanmean(M.reshape(-1, 2, 2), 0)
         self.deflection = ref.deflection_maps(centre, self.descan, Mm, self.w_E.value * 1e3)
 
+    CAL_EXT = ".f4dcal.npz"
+
+    def _cal_name(self):
+        n = self.w_cal_name.value.strip()
+        if not n:
+            src = (self.nomad_ctx or {}).get("path") or getattr(self.ds, "name", "") or "calibration"
+            n = os.path.splitext(os.path.basename(str(src)))[0] + "_calibration"
+        return "".join(c if c.isalnum() or c in "-_." else "_" for c in n)
+
     def _save_cal(self):
         if self.cal is None:
+            self.log("nothing to save: calibrate first")
             return
-        p = os.path.join(self.work_dir, "calibration.json")
-        with open(p, "w") as f:
-            json.dump(self.cal.to_dict(), f, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist")
-                      else str(o))
-        self.log(f"calibration saved: {p}")
-        self.generated_files.append(p)
+        self._bg_settings(self.cal)
+        name = self._cal_name()
+
+        def work():
+            os.makedirs(os.path.join(self.work_dir, "calibrations"), exist_ok=True)
+            p = os.path.join(self.work_dir, "calibrations", name + self.CAL_EXT)
+            self.cal.save(p)
+            pj = os.path.join(self.work_dir, "calibration.json")
+            with open(pj, "w") as f:
+                json.dump(self.cal.to_dict(), f, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist")
+                          else str(o))
+            self.generated_files.append(p)
+            msg = f"calibration saved: {p}"
+            try:
+                r = self.project.store([p], default_name=name) if self.project.connected else None
+            except Exception as e:                                   # noqa: BLE001
+                r = None
+                msg += f"; not stored in NOMAD ({e})"
+            if r:
+                msg += f"; stored in NOMAD project {r['upload_id']} ({r['folder'] or 'top folder'})"
+            elif self.project.connected and "not stored" not in msg:
+                msg += " (choose a NOMAD project in tab 1 to store it there too)"
+            self.log(msg)
+            self._list_cal()
+        self.job.run(work)
+
+    def _nomad_api(self):
+        from . import nomad_hpc as nh
+        if self.project.connected and self.project.token:
+            return nh.Api(self.project.url, self.project.token, retries=1)
+        tok = self.w_nm_token.value.strip() if hasattr(self, "w_nm_token") else ""
+        if self.nomad_ctx.get("url") and tok:
+            return nh.Api(self.nomad_ctx["url"], tok, retries=1)
+        return None
+
+    def _list_cal(self):
+        """Calibrations stored here and in the NOMAD projects (selected project, project of the data set)."""
+        opts = []
+        d = os.path.join(self.work_dir, "calibrations")
+        for f in sorted(glob.glob(os.path.join(d, "*" + self.CAL_EXT))):
+            opts.append((f"here: {os.path.basename(f)}", ("local", f)))
+        api = self._nomad_api()
+        uploads = []
+        if self.project.connected and self.project.selected():
+            uploads.append(self.project.selected())
+        if self.nomad_ctx.get("upload_id"):
+            uploads.append(self.nomad_ctx["upload_id"])
+        for up in dict.fromkeys(uploads):
+            if api is None:
+                break
+            try:
+                for rel, size in api.walk(up, ""):
+                    if rel.endswith(self.CAL_EXT):
+                        opts.append((f"NOMAD {up}: {rel} ({size / 1e6:.1f} MB)", ("nomad", up, rel)))
+            except Exception as e:                                   # noqa: BLE001
+                self.log(f"NOMAD upload {up}: calibrations not listed ({e})")
+        self.w_cal_list.options = opts
+        if opts:
+            self.w_cal_list.value = opts[-1][1]
+        else:
+            self.log("no stored calibrations found (here or in the NOMAD project)")
+
+    def _load_cal(self):
+        v = self.w_cal_list.value
+        if not v:
+            self._list_cal()
+            v = self.w_cal_list.value
+            if not v:
+                return
+
+        def work():
+            if v[0] == "nomad":
+                from . import nomad_hpc as nh
+                p = os.path.join(self.work_dir, "calibrations", "nomad_" + v[1], *v[2].split("/"))
+                nh.download(self._nomad_api(), v[1], v[2], p, chunk_mb=16)
+            else:
+                p = v[1]
+            cal = calm.Calibration.load(p)
+            if self.ds is not None and tuple(cal.det_shape) != tuple(self.ds.det_shape):
+                raise ValueError(f"the calibration is for {tuple(cal.det_shape)} px patterns, the data set has "
+                                 f"{tuple(self.ds.det_shape)}")
+            if self.ds is not None and cal.centre_map is not None and \
+                    tuple(cal.centre_map.shape[:2]) != tuple(self.ds.scan_shape):
+                self.log("note: the maps of the calibration are for another scan size; run the full pass again")
+                cal.centre_map = cal.G_map = cal.quality_map = cal.bg_fraction_map = cal.counts_map = None
+                cal.centre_map_source = "none"
+            self.cal = cal
+            self.w_bg_method.value = cal.bg_method if cal.bg_method in ("smooth", "radial", "none") else "smooth"
+            self.w_bg_sigma.value, self.w_bg_margin.value = cal.bg_sigma, cal.bg_margin
+            self.w_bg_neg.value, self.w_bg_tol.value = cal.bg_neg_penalty, cal.bg_neg_tolerance
+            if self.ds is not None and cal.coarse_positions:
+                pos = [tuple(int(a) for a in q) for q in cal.coarse_positions]
+                self.coarse_frames, self.coarse_pos = self.ds.frames(pos), pos
+                self.coarse_meas = None
+                self.w_bg_show.max = len(pos) - 1
+            self._update_zone_candidates()
+            self._show_cal_info()
+            if cal.centre_map is not None:
+                self._show_beam_maps(f"loaded ({cal.centre_map_source})")
+            self.log(f"calibration loaded from {p}: " + cal.summary())
+        self.job.run(work)
 
     # ================================================================== tab 3
     def _tab_fit(self):
@@ -1760,8 +1900,7 @@ class App:
             raise ValueError("load the libraries first")
         if self.cal is None or not self.cal.mrad_per_px:
             raise ValueError("calibrate first (tab 2)")
-        self.cal.bg_method, self.cal.bg_sigma, self.cal.bg_margin = self.w_bg_method.value, \
-            self.w_bg_sigma.value, self.w_bg_margin.value
+        self._bg_settings(self.cal)
         if self.cal.centre_map is None:
             calm.apply_interpolated(self.cal, self.ds.scan_shape)
         libs = {k: v for k, v in self.libs.items() if self.w_mix.value or k == "BaTiO3" or len(self.libs) == 1}
