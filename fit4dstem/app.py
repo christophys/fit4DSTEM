@@ -3031,7 +3031,11 @@ class App:
         self.w_g_maxn = it(2, 0, 64, "max nodes per job", tip="0: no limit")
         self.w_g_gpn = it(2, 1, 16, "GPUs per node")
         self.w_g_tpg = it(4, 1, 16, "tasks per GPU")
-        self.w_g_time = tx("3-00:00:00", "time limit per epoch", tip="SLURM --time (days-hh:mm:ss)")
+        self.w_g_time = tx("3-00:00:00", "time limit per job", tip="SLURM --time (days-hh:mm:ss); a job runs epoch "
+                                                                    "after epoch and submits its continuation 15 min "
+                                                                    "before the limit")
+        self.w_g_epj = it(0, 0, 100, "epochs per job", tip="0: as many as fit into the time limit; 1: one job per "
+                                                           "epoch (chain)")
         self.w_g_cpus = it(2, 1, 64, "CPUs per task")
         self.w_g_mem = tx("4G", "memory per CPU")
         self.w_g_account = tx("", "account", ph="(none)")
@@ -3082,7 +3086,7 @@ class App:
             W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
             sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
             W.HBox([self.w_g_strain, self.w_g_central]),
-            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time]),
+            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time, self.w_g_epj]),
             W.HBox([self.w_g_nodes, self.w_g_maxn, self.w_g_gpn, self.w_g_tpg]),
             W.HBox([self.w_g_cpus, self.w_g_mem, self.w_g_account]), W.HBox([self.w_g_modules, self.w_g_venv]),
             W.HBox([self.w_g_email, self.w_g_name]), W.HBox([self.w_g_spv]), self.w_g_info,
@@ -3098,7 +3102,7 @@ class App:
         return dict(nodes=nodes, max_nodes=maxn or None, gpus_per_node=int(self.w_g_gpn.value),
                     tasks_per_gpu=int(self.w_g_tpg.value), partition=self.w_g_part.value.strip(),
                     gres_type=self.w_g_gres.value.strip(), cpus_per_task=int(self.w_g_cpus.value),
-                    mem_per_cpu=self.w_g_mem.value.strip(), time=self.w_g_time.value.strip(),
+                    mem_per_cpu=self.w_g_mem.value.strip(), time=self.w_g_time.value.strip(), epochs_per_job=int(self.w_g_epj.value),
                     account=self.w_g_account.value.strip(), env_setup=env + f"source {venv}/bin/activate",
                     job_name=self._g_job_name())
 
@@ -3127,7 +3131,7 @@ class App:
                 sy, sx = self.ds.scan_shape
                 a = (cr.MATERIALS["BaTiO3"].a / 10) / max(float(self.w_step.value or 0.3), 1e-3)
                 n_cols = sy * sx / a ** 2
-            msg = f"= <b>{gpus} GPU(s)</b>, {tasks} tasks per epoch job"
+            msg = f"= <b>{gpus} GPU(s)</b>, {tasks} tasks per job"
             if maxn and int(self.w_g_nodes.value) > maxn:
                 msg += f" — <span style='color:#b00020'>more nodes than allowed ({maxn})</span>"
             if n_cols:
@@ -3148,8 +3152,10 @@ class App:
                            f"{self._g_spline_days(n_cols, spv0, gpus):.1f} days")
                         + ")")
                 if hi > lim:
-                    msg += (f" — <span style='color:#b00020'>an epoch may need more than the time limit "
-                            f"({lim:.0f} h): it is continued by the next job (./submit.sh)</span>")
+                    msg += (f" — an epoch may need more than the time limit ({lim:.0f} h): the job submits its "
+                            f"continuation, which carries on where it stopped")
+                elif lim > 0 and int(self.w_g_epj.value) != 1:
+                    msg += f"; ≈ {max(1, int(lim / max(hi, 1e-6)))}+ finest epochs per job"
             self.w_g_info.value = f"<small>{msg}</small>"
         except Exception:  # noqa: BLE001
             self.w_g_info.value = ""

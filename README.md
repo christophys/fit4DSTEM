@@ -15,7 +15,7 @@ The tool is a widget app with four tabs. It runs in **Jupyter**, as a **Voilà**
 | **2 Calibrate** | Works on a **coarse sample** of patterns that covers the whole scan. It finds the disc radius and edge, the lattice of the discs and the **polynomial distortions** (orders 2…N, e.g. from the energy filter, vanishing at the centre). It also finds **weak discs at half-cell positions** (a centred pattern such as perovskite ⟨100⟩, where the odd reflections are weak). It fits the **incoherent background** from the gaps between the discs, with the smoothing chosen by cross-validation on whole left-out gaps. It assigns the crystal zone and checks the angular scale against the convergence angle and the disc radius of the vacuum reference. If another zone axis fits better, it says so. It builds the **beam-position map**: interpolated from the coarse sample, then refined by a full pass over all patterns. From the **vacuum reference** it gets the descan and hence the **beam deflection** (projected field). |
 | **3 Fit maps** | Fits thickness, tilt, Ti displacement (u in-plane, w along growth) and SrTiO₃ fraction for every pattern. Neighbouring patterns are used as starting points, and refinement passes escape local minima. A **model-based lattice refinement** gives strain and beam position. Maps can be **smoothed** (Gaussian, optionally **layer-aware** so that the sharp interfaces stay sharp). The tab also gives **strain** relative to the mean BaTiO₃ lattice, the **polarization** (Born effective charges), the **field**, and a **depth-resolved** (slab) Ti displacement. Rocking-curve libraries are built here. |
 | **4 Export** | **NXem** (NeXus) file of all maps, validated with `pynxtools`. **NOMAD ELN** entry based on `MappingMeasurement` of [nomad-measurements](https://github.com/FAIRmat-NFDI/nomad-measurements). **Workflow** archive (`workflow2`: data + reference + libraries → load → calibrate → fit → export → NXem + ELN), with a **preview of the workflow graph**. Upload to NOMAD. |
-| **5 GPU cluster** | Prepares the coarse-to-fine reconstruction of the whole field of view for a **SLURM GPU cluster**: checks calibration and background (tab 2, with shortcut buttons) and the start values, then sets the sample model, epochs, priors (incl. the **smoothness of the Ti displacement along the beam**), and SLURM resources (partition, GPU type, nodes, GPUs per node, tasks per GPU, time limit, modules), with a time estimate. The package (configuration, initial 3D model, calibration, geometry libraries, scripts and the code) is **stored in the NOMAD project of the data set**, in chunks. The tab shows **one command** for your computer: it sends a start script through `ssh`; the cluster then fetches the job and the data set from NOMAD (in chunks, resumable), sets up Python, submits the epochs, and **pushes the maps of every epoch to the same NOMAD project**. |
+| **5 GPU cluster** | Prepares the coarse-to-fine reconstruction of the whole field of view for a **SLURM GPU cluster**: checks calibration and background (tab 2, with shortcut buttons) and the start values, then sets the sample model, epochs, priors (incl. the **smoothness of the Ti displacement along the beam**), and SLURM resources (partition, GPU type, nodes, GPUs per node, tasks per GPU, time limit per job, epochs per job, modules), with a time estimate. The package (configuration, initial 3D model, calibration, geometry libraries, scripts and the code) is **stored in the NOMAD project of the data set**, in chunks. The tab shows **one command** for your computer: it sends a start script through `ssh`; the cluster then fetches the job and the data set from NOMAD (in chunks, resumable), sets up Python, submits the epochs, and **pushes the maps of every epoch to the same NOMAD project**. |
 
 | | |
 |---|---|
@@ -406,8 +406,22 @@ without information follow their neighbours.
 
 ### Coarse-to-fine refinement of a whole field of view (`fit4dstem.hpcjob`)
 
-`hpcjob.export_job` writes a job folder for a SLURM GPU cluster. Each epoch is one SLURM job; `submit.sh` chains
-them.
+`hpcjob.export_job` writes a job folder for a SLURM GPU cluster. `submit.sh` submits one job that runs the epochs
+one after the other (`run_epoch.slurm`), so the whole time limit (`slurm.time`, e.g. 3 days) is used and there is one
+queue wait per job rather than per epoch:
+
+* 15 min before the limit (`slurm.signal_seconds`, via `#SBATCH --signal=B:USR1@…`) the job submits its
+  continuation (`--dependency=afterany:<this job>`, so it starts only after this one has ended) and goes on working
+  until SLURM stops it. The continuation picks up the interrupted epoch where it stopped, because every finished
+  segment is already on disk; only the segments in progress at that moment are refined again.
+* A new epoch is not started with less than 20 min left (`slurm.min_start_seconds`, for the start-up cost). An
+  epoch that does not fit completely is still started, because the remaining time is used either way.
+* `slurm.epochs_per_job` > 0 limits the epochs per job (1 = the previous one-job-per-epoch chain). At most
+  `slurm.max_continuations` (30) jobs follow each other automatically.
+* If an epoch fails, no continuation is submitted (the job is renamed `…_STOPPED`). Stop a running reconstruction
+  with `scancel` of the job and of its queued continuation (`squeue -u $USER`).
+* SLURM e-mails come per job (END, FAIL). The job name is updated after each epoch to show the last finished epoch
+  and its χ², and the job log lists all epochs so far.
 
 1. **Epoch 1, one averaged pattern per line.** A line is a row of unit-cell columns parallel to the layers. Its
    pattern is the descan-aligned average of all its probe positions.
@@ -426,8 +440,8 @@ and χ² (`.npy` and `.jpg`), `convergence.jpg`, `summary.json` and the model. A
 
 **Restarting.** Every finished segment is appended at once to a record file of its phase. A restarted phase (any
 number of tasks) replays the records and skips what was done; merges replay the records onto the model.
-`submit.sh` submits only the epochs without a report. So after a crash, a time limit or the last epoch, run
-`./submit.sh` again (with more `finest_epochs` in config.json to continue further).
+`submit.sh` starts at the first epoch without a report. So after a crash or the last epoch, run `./submit.sh`
+again (with more `finest_epochs` in config.json to continue further).
 
 ### Layer transfer matrices (`fit4dstem.transfer`)
 

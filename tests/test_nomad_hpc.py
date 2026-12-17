@@ -214,7 +214,7 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
     a.w_nm_token.value = TOKEN
     a.w_g_t0.value, a.w_g_fine.value, a.w_g_sdepth.value = 11.0, 3, 6.0
     a.w_g_nodes.value, a.w_g_maxn.value, a.w_g_chunk.value, a.w_g_email.value = 2, 2, 1, "x@example.org"
-    a.w_g_tlen.value, a.w_g_spl_hx.value = 6.5, 5.0
+    a.w_g_tlen.value, a.w_g_spl_hx.value, a.w_g_epj.value = 6.5, 5.0, 3
     a._g_check()
     assert "✅ data set in NOMAD" in a.w_g_check.value and "constant thickness" in a.w_g_check.value
     a._g_prepare()
@@ -228,6 +228,8 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
     assert cfg["slurm"]["nodes"] == 2 and "PYTHONPATH" in cfg["slurm"]["env_setup"]
     assert cfg["dataset"] == "data/scan.nxs"
     assert "#SBATCH --gres=gpu:a10080gb:2" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
+    assert cfg["slurm"]["epochs_per_job"] == 3 and "EPJ=3" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
+    assert "--signal=B:USR1@900" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
     assert "hpc_jobs/f4d_scan/total_counts.npy" in f and "hpc_jobs/f4d_scan/code/fit4dstem/ptycho.py" in f
     assert m.max_body <= m.limit
     script = base64.b64decode(a.w_g_cmd.value.split()[1]).decode()
