@@ -143,9 +143,21 @@ def session_dir(prefix):
     remove_stale_sessions(base, prefix)
     return tempfile.mkdtemp(prefix=prefix, dir=base)
 
+def is_secure(headers):
+    """True if the browser uses https (or the app runs on this computer): only then may a password for the cluster
+    be entered (tab 5, direct start)."""
+    if _h(headers, "x-forwarded-proto").split(",")[0].strip() == "https":
+        return True
+    host = (_h(headers, "x-forwarded-host") or _h(headers, "host")).split(",")[0].strip().rsplit(":", 1)[0]
+    return host in ("localhost", "127.0.0.1", "[::1]")
+
+
 def make_app(cookies=None, headers=None, root_path=None, work_dir=None):
     data = os.environ.get("FIT4DSTEM_DATA") or work_dir
-    app = App(data_dir=data, work_dir=work_dir, server_mode=True)
+    split = lambda k: [v.strip() for v in os.environ.get(k, "").split(",") if v.strip()]  # noqa: E731
+    app = App(data_dir=data, work_dir=work_dir, server_mode=True, secure=is_secure(headers),
+              allowed_hosts=split("FIT4DSTEM_SSH_ALLOWED"),
+              trusted_hosts=dict(v.split("=", 1) for v in split("FIT4DSTEM_SSH_HOSTKEYS") if "=" in v))
     banner = W.HTML()
     connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner)
     app.ui.children = (banner,) + tuple(app.ui.children)

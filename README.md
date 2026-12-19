@@ -15,7 +15,7 @@ The tool is a widget app with four tabs. It runs in **Jupyter**, as a **Voilà**
 | **2 Calibrate** | Works on a **coarse sample** of patterns that covers the whole scan. It finds the disc radius and edge, the lattice of the discs and the **polynomial distortions** (orders 2…N, e.g. from the energy filter, vanishing at the centre). It also finds **weak discs at half-cell positions** (a centred pattern such as perovskite ⟨100⟩, where the odd reflections are weak). It fits the **incoherent background** from the gaps between the discs, with the smoothing chosen by cross-validation on whole left-out gaps. It assigns the crystal zone and checks the angular scale against the convergence angle and the disc radius of the vacuum reference. If another zone axis fits better, it says so. It builds the **beam-position map**: interpolated from the coarse sample, then refined by a full pass over all patterns. From the **vacuum reference** it gets the descan and hence the **beam deflection** (projected field). |
 | **3 Fit maps** | Fits thickness, tilt, Ti displacement (u in-plane, w along growth) and SrTiO₃ fraction for every pattern. Neighbouring patterns are used as starting points, and refinement passes escape local minima. A **model-based lattice refinement** gives strain and beam position. Maps can be **smoothed** (Gaussian, optionally **layer-aware** so that the sharp interfaces stay sharp). The tab also gives **strain** relative to the mean BaTiO₃ lattice, the **polarization** (Born effective charges), the **field**, and a **depth-resolved** (slab) Ti displacement. Rocking-curve libraries are built here. |
 | **4 Export** | **NXem** (NeXus) file of all maps, validated with `pynxtools`. **NOMAD ELN** entry based on `MappingMeasurement` of [nomad-measurements](https://github.com/FAIRmat-NFDI/nomad-measurements). **Workflow** archive (`workflow2`: data + reference + libraries → load → calibrate → fit → export → NXem + ELN), with a **preview of the workflow graph**. Upload to NOMAD. |
-| **5 GPU cluster** | Prepares the coarse-to-fine reconstruction of the whole field of view for a **SLURM GPU cluster**: checks calibration and background (tab 2, with shortcut buttons) and the start values, then sets the sample model, epochs, priors (incl. the **smoothness of the Ti displacement along the beam**), and SLURM resources (partition, GPU type, nodes, GPUs per node, tasks per GPU, time limit per job, epochs per job, modules), with a time estimate. The package (configuration, initial 3D model, calibration, geometry libraries, scripts and the code) is **stored in the NOMAD project of the data set**, in chunks. The tab shows **one command** for your computer: it sends a start script through `ssh`; the cluster then fetches the job and the data set from NOMAD (in chunks, resumable), sets up Python, submits the epochs, and **pushes the maps of every epoch to the same NOMAD project**. |
+| **5 GPU cluster** | Prepares the coarse-to-fine reconstruction of the whole field of view for a **SLURM GPU cluster**: checks calibration and background (tab 2, with shortcut buttons) and the start values, then sets the sample model, epochs, priors (incl. the **smoothness of the Ti displacement along the beam**), and SLURM resources (partition, GPU type, nodes, GPUs per node, tasks per GPU, time limit per job, epochs per job, modules), with a time estimate. The package (configuration, initial 3D model, calibration, geometry libraries, scripts and the code) is **stored in the NOMAD project of the data set**, in chunks. **Start it from the dashboard** (SSH login with password and one-time code, host key confirmed first; queue, log and cancel) or with **one command** on your computer: a start script is sent through `ssh`; the cluster then fetches the job and the data set from NOMAD (in chunks, resumable), sets up Python, submits the epochs, and **pushes the maps of every epoch to the same NOMAD project**. |
 
 | | |
 |---|---|
@@ -357,21 +357,65 @@ arXiv:2005.01530) -- explicit priors to separate parameters the data cannot dist
    `hpc_jobs/<job name>/` of the data set's project (or the project chosen in tab 1). Every request is at most the
    chunk size (32 MB by default): small files are grouped into zips, larger files are stored as numbered parts with
    a manifest (size + SHA-256) and joined again on the cluster.
-3. Run the command shown (PowerShell, cmd, bash or zsh, on a computer with `ssh <host>` access to the cluster):
+3. Start it, either **directly from the dashboard** (section 7 of tab 5) or with the command shown:
+   * **Directly**: enter the login node, user name and password (and the one-time code, if the cluster asks for
+     one) and press *log in and start*. On first contact the dashboard shows the SHA-256 fingerprint of the host key
+     and sends nothing until you have compared it with the one published by your computing centre and ticked the
+     box. The password is passed to the SSH library (`paramiko`) for this login only; it is never stored, logged or
+     written to NOMAD, and the field is cleared afterwards. The start script goes through stdin and runs detached on
+     the login node (`nohup setsid`), so closing the dashboard does not stop it; its output is shown while it runs.
+     *queue and log* shows the SLURM jobs of the reconstruction and the end of the newest job log; *cancel the job*
+     cancels the running job and its queued continuation. In the NOMAD dashboard the password field is used only if
+     the page is served through https; `FIT4DSTEM_SSH_ALLOWED` (hosts) and `FIT4DSTEM_SSH_HOSTKEYS` (confirmed
+     fingerprints) restrict it further. Without `paramiko` the tab offers to install it (own computer) or names the
+     administrators (NOMAD).
+   * **From your computer** (PowerShell, cmd, bash or zsh, with `ssh <host>` access to the cluster):
 
-       echo <start script, base64> | ssh hpc "umask 077; mkdir -p ~/fit4dstem_jobs; base64 -di > ...; bash ..."
+         echo <start script, base64> | ssh hpc "umask 077; mkdir -p ~/fit4dstem_jobs; base64 -di > ...; bash ..."
 
    The start script deletes itself, keeps the token in `~/fit4dstem_jobs/<job>/.nomad_token` (mode 600), loads the
    modules, fetches the job and the data set (`GET …/raw/…?offset=&length=` in chunks; an interrupted download
-   continues; the data set is kept once in `~/fit4dstem_jobs/_data/`), creates the Python environment once
-   (`cupy-cuda12x` and the dependencies), and runs `./submit.sh`. Running the command again resumes: finished
-   downloads and epochs are skipped, and nothing is submitted while epochs of the job are still queued.
+   continues; the data set is kept once in `~/fit4dstem_jobs/_data/`; settings, scripts and code are always fetched
+   again, so a job stored again with new settings of the same size is not mixed up) and repairs Windows line ends.
+   It needs **Python 3.10 to 3.13**: an existing environment with an older Python is moved aside
+   (`<venv>.old.<date>`); a new one is made with the first suitable `python3.12`, `python3.11`, … found (after the
+   modules are loaded); if the system has none, Python 3.12 is installed into `~/fit4dstem_jobs/_python` with `uv`
+   (downloaded from PyPI, checksum verified); if that fails too, the script stops and lists the Python modules of the
+   cluster. Missing packages (numpy, scipy, h5py, matplotlib, scikit-image, ase, pyyaml, `cupy-cuda12x`) are
+   installed, and the script reports whether cupy sees a GPU. `submit.sh` refuses to submit with a Python older than
+   3.10, and every task stops at once with a clear message if cupy cannot use the GPU of its node (no `--gres`,
+   missing CUDA module, driver too old for `cupy-cuda12x`). Module scripts may use unset variables: they are loaded
+   with `set +u`. All job files are written with Unix line ends, also on Windows. Running the start again resumes:
+   finished downloads and epochs are skipped, and nothing is submitted while epochs of the job are still queued.
 4. After every epoch the report (`epochs/eNN_<label>/`: maps as `.npy` + `.jpg`, convergence plot, summary, model)
    and `history.json` are pushed to `hpc_jobs/<job name>/results/`. If a compute node cannot reach NOMAD, the next
    epoch or `python -m fit4dstem.hpcjob push config.json` (login node; also run by `./submit.sh`) pushes them.
 
-The cluster uses a NOMAD **app token** (made by the dashboard, valid for up to 30 days or the maximum the NOMAD
-allows). It is only part of the start command, never stored in NOMAD: do not share the command.
+**Space on the cluster.** With *free the space on the cluster afterwards* (tab 5, on by default), the job ends, once
+all epochs are done, with `python -m fit4dstem.hpcjob clean config.json`: it pushes what is still missing, then reads
+every result file (all files of `epochs/eNN_*`, `history.json`, `layers.json`) back from NOMAD and compares it with
+the one on the cluster, byte by byte; a file that is missing or different is sent again. Only if all epochs are
+finished, no job of the reconstruction is still queued and all files are identical, the data are deleted on the
+cluster: the epochs, models and records (`epochs/`, `models/`, `updates/`), the inputs of the job (libraries,
+calibration, start model: they are in the job folder in NOMAD) and the data set in `~/fit4dstem_jobs/_data/` (kept if
+another unfinished job there uses it, or if NOMAD does not have it with the same size). Settings, scripts, code and
+logs stay, and `cleaned.json` records it. Otherwise nothing is deleted, and the log says why. A finished job is not
+computed again when it is started again (unless its settings change, or `cleaned.json` is deleted). For a job that is
+already finished (also one of an older version), use *delete data of the job* in section 7. The Python environment
+(several GB, `~/venvs/fit4dstem` by default) stays for the next job; pip and uv keep no download caches.
+
+**Token for the cluster.** The dashboard makes one for the job: a personal access token limited to uploads
+(`uploads:read`, `uploads:write`; NOMAD ≥ 1.4.3), else an app token, each valid for up to *token valid (days)* or the
+maximum the NOMAD allows. If the dashboard's own token may not create others, that token is used itself if it lives
+long enough; otherwise the tab explains how to make a personal access token in NOMAD (profile menu > Settings >
+Tokens) and paste it into *token for the cluster*. The token is only part of the start script, never stored in NOMAD:
+do not share the command. Storing waits while NOMAD still processes the previous files of the upload (NOMAD answers
+at once and refuses further files until its background process has finished).
+
+**Two things at a time.** Work on NOMAD and the cluster (storing the job, starting it, queue, cancel, storing
+calibrations and libraries in NOMAD, pushing files, downloads) runs in its own thread with its own progress bar and
+stop button (*NOMAD, cluster*), next to the computations on the data (*computation here*); each of the two runs one
+thing at a time.
 
 ### Background between the discs
 

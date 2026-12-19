@@ -1062,6 +1062,22 @@ def _seconds(txt):
     return d * 86400 + sec
 
 
+def clean(cfg, log=print):
+    """Push what is missing, then delete data, results and inputs here once NOMAD has every result
+    (nomad_hpc.clean)."""
+    from . import nomad_hpc as nh
+    try:
+        push_results(cfg, log)
+    except Exception as e:                                       # noqa: BLE001
+        log(f"results not pushed now ({e}); they are compared and sent one by one")
+    sm = hpc.load_model(hpc._p(cfg, cfg["model"])) if os.path.exists(hpc._p(cfg, cfg["model"])) else None
+    n = len(plan(cfg, sm)) if sm is not None else cfg.get("n_epochs")
+    try:
+        return nh.clean(cfg["_dir"], log, n_epochs=n)
+    except (OSError, ValueError, KeyError) as e:
+        log(f"data here not deleted completely: {e}")
+
+
 def job_end_time(cfg, now=None):
     """End of the running job's time limit (unix seconds): SLURM_JOB_END_TIME (SLURM >= 23), else the time left
     from squeue, else the configured limit from now."""
@@ -1105,7 +1121,9 @@ EPOCH_SLURM = """#!/bin/bash
 set -eEuo pipefail
 cd "$SLURM_SUBMIT_DIR"
 mkdir -p logs models updates epochs
+set +u
 {env_setup}
+set -u
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 E=${{EPOCH:?set EPOCH}}
 read NEXT N <<< "$(python -m fit4dstem.hpcjob next config.json)"
@@ -1114,6 +1132,9 @@ CONT=${{CONT:-0}}
 JOB_END=$(python -m fit4dstem.hpcjob jobend config.json)
 EPJ={epochs_per_job}
 CONTINUED=""
+if [ -f nomad_hpc.py ] && python nomad_hpc.py finished; then
+  echo "this reconstruction is finished: its results are in NOMAD, its data here were deleted (cleaned.json)"; exit 0
+fi
 echo "job $SLURM_JOB_ID: epochs $E..$LAST on $(hostname), $SLURM_NTASKS tasks, $(date), ends $(date -d @$JOB_END)"
 
 # continuation job for epoch $1 (after this job, whatever its end state); at most {max_continuations} in a row
@@ -1174,6 +1195,10 @@ while [ $E -le $LAST ]; do
 done
 trap - ERR
 echo "job $SLURM_JOB_ID done: $DONE_HERE epoch(s), $(date)"
+if [ -z "$CONTINUED" ] && [ "$(python -m fit4dstem.hpcjob next config.json | cut -d' ' -f1)" -gt "$N" ]; then
+  # all epochs done: free the space here once every result is confirmed in NOMAD (if chosen in the dashboard)
+  python -m fit4dstem.hpcjob clean config.json --auto || echo "data here not deleted (see above)"
+fi
 """
 
 SUBMIT_SH = """#!/bin/bash
@@ -1184,8 +1209,19 @@ SUBMIT_SH = """#!/bin/bash
 #                                      ./submit.sh --force   (even if epochs of this job are still queued)
 set -euo pipefail
 cd "$(dirname "$0")"
+set +u
 {env_setup}
+set -u
+if ! python -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+  echo "$(python --version 2>&1) is too old: fit4dstem needs Python 3.10 or newer. Nothing was submitted."
+  exit 1
+fi
 python -m fit4dstem.hpcjob push config.json || echo "(results not pushed to NOMAD now)"
+if [ -f nomad_hpc.py ] && python nomad_hpc.py finished; then
+  echo "this reconstruction is finished: its results are in NOMAD, its data here were deleted"
+  echo "(delete cleaned.json and run the start command again to repeat it)"; exit 0
+fi
+rm -f cleaned.json
 if [ "${{1:-}}" = "--force" ]; then shift; elif squeue -h -u "$USER" -o %j 2>/dev/null | grep -q "^{job_name}_e"; then
   echo "epochs of {job_name} are still queued or running (squeue -u $USER): nothing submitted (./submit.sh --force)"
   exit 0
@@ -1230,7 +1266,7 @@ every epoch.
 
 def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options, schedule, slurm, email=None,
                branch="main", dataset_name=None, seconds_per_visit=None, nomad=None, total_counts_map=None,
-               with_code=False, experiment="interpolate"):
+               with_code=False, experiment="interpolate", cleanup=True):
     """Job folder (+ .tar.gz) for the reconstruction on a SLURM GPU cluster.
 
     experiment: pattern matched at a column in the finest epochs: "interpolate" (bilinear from the 4 nearest
@@ -1239,7 +1275,8 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
     nomad: dict(api, upload_id, folder[, results, chunk_mb]) -- every epoch is pushed to that NOMAD project;
     total_counts_map: total counts of every pattern (saves reading all frames for the SrTiO3 / BaTiO3 assignment);
     with_code: the fit4dstem package is copied into code/ (put on PYTHONPATH by the scripts), so the cluster runs
-    exactly this version."""
+    exactly this version; cleanup: when all epochs are done, every result is read back from NOMAD and compared, and
+    only then the data set, results and inputs are deleted on the cluster (:func:`nomad_hpc.clean`)."""
     import pickle
     import tarfile
     from dataclasses import asdict
@@ -1269,8 +1306,9 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
                options=asdict(options) if not isinstance(options, dict) else options, schedule=schedule,
                tile_cells=8, slurm=sl, notify=dict(email=email, method="slurm") if email else {},
                seconds_per_visit=seconds_per_visit, nomad=dict(nomad) if nomad else None,
-               experiment=experiment)
-    with open(os.path.join(job_dir, "config.json"), "w") as f:
+               experiment=experiment, cleanup=bool(cleanup))
+    cfg["n_epochs"] = len(plan(dict(cfg, _dir=job_dir), sm))
+    with open(os.path.join(job_dir, "config.json"), "w", newline="\n") as f:
         json.dump(cfg, f, indent=1)
     cfg["_dir"] = job_dir
     fmt = dict(job_name=sl["job_name"], partition=sl["partition"], nodes=sl["nodes"],
@@ -1283,9 +1321,9 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
                min_start_seconds=int(sl["min_start_seconds"]), max_continuations=int(sl["max_continuations"]),
                epochs_per_job_text=("as many epochs as fit" if not int(sl["epochs_per_job"]) else
                                     f"at most {int(sl['epochs_per_job'])} per job"))
-    with open(os.path.join(job_dir, "run_epoch.slurm"), "w") as f:
+    with open(os.path.join(job_dir, "run_epoch.slurm"), "w", newline="\n") as f:
         f.write(EPOCH_SLURM.format(**fmt))
-    with open(os.path.join(job_dir, "submit.sh"), "w") as f:
+    with open(os.path.join(job_dir, "submit.sh"), "w", newline="\n") as f:
         f.write(SUBMIT_SH.format(**fmt))
     os.chmod(os.path.join(job_dir, "submit.sh"), 0o755)
     P = plan(cfg, sm)
@@ -1296,7 +1334,7 @@ def export_job(job_dir, dataset, cal, libraries, sm, region, simulator, options,
         est = f"  (~{v * seconds_per_visit / nt / 3600:.1f} h with {nt} tasks at {seconds_per_visit:.0f} s/visit)" \
             if seconds_per_visit else ""
         rows.append(f"    epoch {p['epoch']:2d}  {p['label']:13s} {p['n_segments']:6d} segments{est}")
-    with open(os.path.join(job_dir, "README.md"), "w") as f:
+    with open(os.path.join(job_dir, "README.md"), "w", newline="\n") as f:
         f.write(JOB_README.format(dataset_name=dataset_name or dataset, region=list(region),
                                   n_cols=sum(len(v) for v in lines.values()), n_lines=len(lines),
                                   layers=sm.n_layers, n_sc=simulator["n_sc"], n_epochs=len(P), plan="\n".join(rows),
@@ -1322,17 +1360,25 @@ def copy_code(dest):
 
 
 def stage_in_nomad(job_dir, api_url, token, upload_id, folder, data_upload, data_path, chunk_mb=32, host="hpc",
-                   modules="", venv="~/venvs/fit4dstem", token_days=30, progress=None, log=print, api=None):
+                   modules="", venv="~/venvs/fit4dstem", token_days=30, progress=None, log=print, api=None,
+                   job_token=""):
     """Store a job folder (written by :func:`export_job` with ``nomad=``) in a NOMAD project, in requests of at
     most ``chunk_mb``, and make the start command for the user's computer.
 
-    A long-lived app token (``token_days``, at most what NOMAD allows) is created for the cluster: it fetches the
-    job and the data set with it and pushes the results of every epoch.  It is only part of the start command
-    (shown to the user), never stored in NOMAD.  Returns dict(command, script, token_days, requests, files)."""
+    A token for the cluster: ``job_token`` if given (checked here), else a new personal access token limited to
+    uploads, or an app token (``token_days``, at most what NOMAD allows; see :meth:`nomad_hpc.Api.job_token`).  The
+    cluster fetches the job and the data set with it and pushes the results of every epoch.  It is only part of the
+    start script (shown to the user or sent through SSH), never stored in NOMAD.  Returns dict(command, script,
+    token_days, token_kind, requests, files)."""
     from . import nomad_hpc as nh
     import shutil
     api = api or nh.Api(api_url, token, log=log)
-    app_token, days = api.app_token(token_days)
+    if str(job_token).strip():
+        app_token = str(job_token).strip()
+        days, kind = nh.token_days_left(app_token), "the token entered for the cluster"
+        nh.Api(api_url, app_token, log=log, retries=1).listdir(upload_id)          # fails here, not on the cluster
+    else:
+        app_token, days, kind = api.job_token(token_days, name="fit4dstem " + os.path.basename(job_dir.rstrip("/")))
     shutil.copy2(nh.__file__, os.path.join(job_dir, "nomad_hpc.py"))
     items = []
     for root, dirs, files in os.walk(job_dir):
@@ -1346,8 +1392,8 @@ def stage_in_nomad(job_dir, api_url, token, upload_id, folder, data_upload, data
     job = os.path.basename(os.path.abspath(job_dir))
     script = nh.bootstrap_script(job, api_url, upload_id, folder, data_upload, data_path, app_token, modules=modules,
                                  venv=venv, chunk_mb=chunk_mb)
-    return dict(command=nh.start_command(script, host, job), script=script, token_days=days, requests=n,
-                files=len(items))
+    return dict(command=nh.start_command(script, host, job), script=script, token_days=days, token_kind=kind,
+                requests=n, files=len(items))
 
 
 # ---------------------------------------------------------------------------------------------- local + CLI
@@ -1378,7 +1424,7 @@ def run_local(cfg, tasks=1, epochs=None, log=print):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m fit4dstem.hpcjob")
-    ap.add_argument("command", choices=["plan", "next", "label", "push", "mailinfo", "jobname", "jobend", "phase", "merge", "evaluate", "report", "benchmark",
+    ap.add_argument("command", choices=["plan", "next", "label", "push", "mailinfo", "jobname", "jobend", "clean", "phase", "merge", "evaluate", "report", "benchmark",
                                         "run-local", "status"])
     ap.add_argument("config")
     ap.add_argument("--epoch", type=int, default=1)
@@ -1387,6 +1433,7 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--seconds-per-visit", type=float, default=None)
     ap.add_argument("--failed", action="store_true")
+    ap.add_argument("--auto", action="store_true", help="clean: only if chosen in the dashboard (config cleanup)")
     a = ap.parse_args(argv)
     cfg = hpc.load_config(a.config)
     task, ntasks, local = hpc._slurm_ids(a)
@@ -1414,6 +1461,9 @@ def main(argv=None):
         print("\n".join(status_lines(cfg, a.epoch, a.failed)), flush=True)
     elif a.command == "jobname":
         print(job_name_for(cfg, a.epoch, a.failed))
+    elif a.command == "clean":         # free the space here once all results are confirmed in NOMAD
+        if cfg.get("cleanup", True) or not a.auto:
+            clean(cfg)
     elif a.command == "jobend":        # end of this job's time limit (unix seconds)
         print(job_end_time(cfg))
     elif a.command == "push":          # reports not yet in the NOMAD project (login node: has internet)

@@ -16,7 +16,8 @@ MOCK_PY = """#!/bin/bash
 # python -m fit4dstem.hpcjob <cmd> config.json [--epoch E]
 if [ "$1" = "-m" ] && [ "$2" = "fit4dstem.hpcjob" ]; then
   case "$3" in
-    next) echo "1 $N_EPOCHS";;
+    next) n=$(ls epochs/*/summary.json 2>/dev/null | wc -l)
+          if [ $n -ge $N_EPOCHS ]; then echo "$((N_EPOCHS + 1)) $N_EPOCHS"; else echo "1 $N_EPOCHS"; fi;;
     label) echo "L";;
     jobend) echo $(( $(date +%s) + JOB_LEFT ));;
     *) echo "py $3 ${@:4}" >> calls.log;;
@@ -73,6 +74,18 @@ def test_all_epochs_in_one_job(tmp_path):
     assert p.returncode == 0, p.stdout + p.stderr
     assert calls.count(" report ") == 5 and "sbatch" not in calls
     assert "5 epoch(s)" in p.stdout
+    assert "py clean config.json --auto" in calls                 # all done: free the space (if chosen)
+
+
+def test_finished_job_does_nothing(tmp_path):
+    from fit4dstem import nomad_hpc as nh
+    env = _job(tmp_path)
+    shutil.copy(nh.__file__, tmp_path / "nomad_hpc.py")
+    c = dict(schedule=dict(finest_epochs=3), slurm=dict(job_name="f4d"))
+    (tmp_path / "config.json").write_text(__import__("json").dumps(c))
+    (tmp_path / "cleaned.json").write_text(__import__("json").dumps(dict(settings=nh._settings(c))))
+    p, calls = _run(tmp_path, env)
+    assert p.returncode == 0 and "is finished" in p.stdout and "srun" not in calls, p.stdout + p.stderr
 
 
 def test_continuation_when_time_runs_short(tmp_path):
@@ -81,6 +94,7 @@ def test_continuation_when_time_runs_short(tmp_path):
     p, calls = _run(tmp_path, env)
     assert p.returncode == 0, p.stdout + p.stderr
     assert calls.count(" report ") == 1          # the first epoch always runs
+    assert " clean " not in calls                # not finished: nothing is deleted
     sb = [c for c in calls.splitlines() if c.startswith("sbatch")]
     assert len(sb) == 1 and "EPOCH=2,LAST=5,CONT=1" in sb[0] and "afterany:77" in sb[0]
     assert (tmp_path / "sbatch_env.log").read_text().strip() == "0"     # no SLURM_* variables leak into sbatch

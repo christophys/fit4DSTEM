@@ -115,9 +115,19 @@ def setup(cfg, model_path, local_rank=0):
     s = cfg["simulator"]
     backend = s.get("backend", "cpu")
     if backend == "gpu":
-        import cupy
-        ngpu = int(cfg.get("slurm", {}).get("gpus_per_node", cupy.cuda.runtime.getDeviceCount()) or 1)
-        cupy.cuda.Device(local_rank % max(ngpu, 1)).use()
+        try:
+            import cupy
+            found = cupy.cuda.runtime.getDeviceCount()
+        except Exception as e:                                                  # noqa: BLE001
+            raise RuntimeError(
+                "a GPU was requested, but cupy cannot use one on %s (%s). Usual reasons: the job did not get a GPU "
+                "(--gres), the CUDA module is missing, or this cupy needs a newer GPU driver than the node has "
+                "(cupy-cuda12x: driver for CUDA 12)." % (os.uname().nodename, str(e).splitlines()[0][:200])) from None
+        if not found:
+            raise RuntimeError("a GPU was requested, but none is visible on %s (CUDA_VISIBLE_DEVICES=%s)"
+                               % (os.uname().nodename, os.environ.get("CUDA_VISIBLE_DEVICES", "")))
+        ngpu = int(cfg.get("slurm", {}).get("gpus_per_node", found) or 1)
+        cupy.cuda.Device(local_rank % max(min(ngpu, found), 1)).use()
     ds = fio.open_dataset(_p(cfg, cfg["dataset"]))
     with open(_p(cfg, cfg["calibration"]), "rb") as f:
         cal = pickle.load(f)
