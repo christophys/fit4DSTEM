@@ -75,7 +75,7 @@ def test_dashboard_stores_and_loads_calibration_in_nomad(tmp_path):
     from fit4dstem.app import App
     m = MockNomad()
     a = App(data_dir=str(tmp_path), work_dir=str(tmp_path / "w"))
-    a.job.run = lambda fn, done=None, err=None, block=False: fn()
+    a.job.run = a.job_hpc.run = lambda fn, done=None, err=None, block=False: fn()
     a.project.url, a.project.token = m.url, TOKEN
     a.project.refresh()
     a.project.w_sel.value = "U1"

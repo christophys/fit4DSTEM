@@ -46,8 +46,9 @@ def test_push_in_chunks_and_fetch_back(tmp_path):
     assert (dest / "big.npz").read_bytes() == big                 # joined, checksum verified
     assert not list(dest.glob("big.npz.part0*")) and len(got) > 14
     n0 = len(m.requests)
-    nh.fetch_folder(api, "U1", "hpc_jobs/J1", str(dest), chunk_mb=0.25)     # again: nothing is downloaded
-    assert not [r for r in m.requests[n0:] if r[1].startswith("uploads/U1/raw/")]
+    nh.fetch_folder(api, "U1", "hpc_jobs/J1", str(dest), chunk_mb=0.25)     # again: only the small files
+    again = [r[1] for r in m.requests[n0:] if r[1].startswith("uploads/U1/raw/")]  # (settings, scripts, code)
+    assert again and not [r for r in again if "big.npz" in r]
     assert (dest / "code" / "pkg" / "m11.py").read_bytes() == (src / "code" / "pkg" / "m11.py").read_bytes()
 
 
@@ -99,8 +100,10 @@ def test_start_script_fetches_job_and_data_and_submits(tmp_path):
     nh.push(api, "U1", [(str(p), p.name) for p in job.iterdir()], "hpc_jobs/J1", chunk_mb=0.25)
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)
-    os.symlink(sys.executable, venv / "bin" / "python")
-    (venv / "bin" / "activate").write_text("pip() { echo pip-stub; }\n")
+    (venv / "bin" / "python").write_text(f'#!/bin/bash\nif [ "$1" = -m ] && [ "$2" = pip ]; then echo pip-stub; '
+                                         f'exit 0; fi\nexec {sys.executable} "$@"\n')
+    (venv / "bin" / "python").chmod(0o755)
+    (venv / "bin" / "activate").write_text(f'export PATH="{venv / "bin"}:$PATH"\n')
     base = tmp_path / "jobs"
     s = nh.bootstrap_script("J1", m.url, "U1", "hpc_jobs/J1", "U1", "raw_data/scan.nxs", TOKEN, venv=str(venv),
                             base=str(base), chunk_mb=0.25)
@@ -114,6 +117,11 @@ def test_start_script_fetches_job_and_data_and_submits(tmp_path):
     assert (jd / "data" / "scan.nxs").read_bytes() == data                     # symlink to the shared data folder
     assert oct((jd / ".nomad_token").stat().st_mode)[-3:] == "600"
     assert not script.exists()                                                  # the script removes itself
+    (jd / "submitted.txt").unlink()                                             # finished and cleaned: started again,
+    (jd / "cleaned.json").write_text(json.dumps(dict(settings=nh._settings({}))))   # nothing is computed again
+    script.write_text(s)
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0 and "is finished" in r.stdout and not (jd / "submitted.txt").exists(), r.stdout + r.stderr
 
 
 def test_push_results_per_epoch(tmp_path):
@@ -172,7 +180,7 @@ def test_depth_smoothness_gradient_and_pull():
     assert pt.PtychoOptions().sigma_depth_pm > 0 and sc.RefineOptions().sigma_depth_pm > 0
 
 
-def test_dashboard_prepares_package_in_nomad(tmp_path):
+def test_dashboard_prepares_package_in_nomad(tmp_path, monkeypatch):
     """Tab 5: calibrated synthetic data 'opened from NOMAD' -> package stored in the (mock) project in chunks ->
     start command; the stored config carries the SLURM settings, the schedule and the NOMAD target."""
     from fit4dstem import calibration as calm
@@ -207,7 +215,16 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
             fn()
         except Exception as e:  # noqa: BLE001
             err(e)
-    a.job.run = run
+    a.job.run = a.job_hpc.run = run
+    import builtins
+
+    from fit4dstem import hpcjob
+
+    def windows_open(file, mode="r", *x, **k):            # as on Windows: text files get CR LF unless newline is set
+        if "b" not in mode and "r" not in mode and k.get("newline") is None and len(x) < 4:
+            k["newline"] = "\r\n"
+        return builtins.open(file, mode, *x, **k)
+    monkeypatch.setattr(hpcjob, "open", windows_open, raising=False)
     a.ds, a.cal, a.libs = ds, cal, libs
     a.w_bg_method.value = cal.bg_method
     a.nomad_ctx = {"url": m.url, "upload_id": "U1", "path": "raw/scan.nxs"}
@@ -228,6 +245,8 @@ def test_dashboard_prepares_package_in_nomad(tmp_path):
     assert cfg["slurm"]["nodes"] == 2 and "PYTHONPATH" in cfg["slurm"]["env_setup"]
     assert cfg["dataset"] == "data/scan.nxs"
     assert "#SBATCH --gres=gpu:a10080gb:2" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
+    for n in ("run_epoch.slurm", "submit.sh", "config.json"):                  # Unix line ends, also from Windows
+        assert b"\r" not in f["hpc_jobs/f4d_scan/" + n], n
     assert cfg["slurm"]["epochs_per_job"] == 3 and "EPJ=3" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
     assert "--signal=B:USR1@900" in f["hpc_jobs/f4d_scan/run_epoch.slurm"].decode()
     assert "hpc_jobs/f4d_scan/total_counts.npy" in f and "hpc_jobs/f4d_scan/code/fit4dstem/ptycho.py" in f

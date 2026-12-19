@@ -12,6 +12,12 @@ Environment variables of the NOMAD app process:
 * ``FIT4DSTEM_NOMAD_API``     -- API URL the app uses for NOMAD (default: this NOMAD)
 * ``FIT4DSTEM_LIBRARIES``     -- persistent folder(s) for rocking-curve libraries, shared by the users (several
   separated by ``:``); without it, the users store libraries in their NOMAD projects or download them
+* ``FIT4DSTEM_SSH_HOST``      -- login node suggested in tab 5 (direct start on the cluster)
+* ``FIT4DSTEM_SSH_ALLOWED``   -- comma-separated hosts the dashboard may connect to (recommended; empty: any)
+* ``FIT4DSTEM_SSH_HOSTKEYS``  -- confirmed host keys, "host:22=SHA256:...", comma-separated
+
+The direct start needs the Python package paramiko in the NOMAD app environment (``pip install paramiko``); it is
+offered only when the page is served through https.
 """
 import os
 
