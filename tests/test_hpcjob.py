@@ -81,7 +81,8 @@ def test_status_for_the_slurm_mail(tmp_path):
     assert "FAILED" in "\n".join(hj.status_lines(cfg, 3, failed=True))
     fmt = dict(job_name="f4d_x", partition="p", nodes=1, tasks_per_node=1, gpus_per_node=1, gres_type="",
                cpus_per_task=1, mem_per_cpu="1G", time="1:00:00", account_line="", email="a@b", tasks_per_gpu=1,
-               ntasks=1, env_setup="true")
+               ntasks=1, env_setup="true", epochs_per_job=0, signal_seconds=900, min_start_seconds=1200,
+               max_continuations=30, epochs_per_job_text="x")
     import subprocess
     script = hj.EPOCH_SLURM.format(**fmt)
     assert "scontrol update JobId=$SLURM_JOB_ID" in script and "trap on_error ERR" in script

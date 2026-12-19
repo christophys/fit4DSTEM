@@ -23,6 +23,7 @@ class MockNomad:
         self.requests = []
         self.bodies = []
         self.extra = {}      # (method, path) -> f(query, body) -> (code, obj): further endpoints for other tests
+        self.running, self.busy, self.status = {}, 0, "SUCCESS"   # busy > 0: every PUT is followed by a process
         mock = self
 
         class H(BaseHTTPRequestHandler):
@@ -64,7 +65,8 @@ class MockNomad:
                     return self._send(200, {"upload_id": uid, "data": {"upload_id": uid}})
                 if len(parts) == 2 and parts[0] == "uploads" and method == "GET":
                     return self._send(200, {"upload_id": parts[1], "data": {
-                        "upload_id": parts[1], "process_running": False, "process_status": "SUCCESS", "errors": [],
+                        "upload_id": parts[1], "process_running": self._busy(parts[1]), "process_status": mock.status,
+                        "errors": [],
                         "upload_name": mock.names.get(parts[1], "")}})
                 if len(parts) >= 3 and parts[0] == "uploads":
                     uid, kind, path = parts[1], parts[2], "/".join(parts[3:]).strip("/")
@@ -108,9 +110,24 @@ class MockNomad:
                         if getattr(mock, "limit", None) and n > mock.limit:
                             self.rfile.read(n)
                             return self._send(413, {"detail": "request entity too large"})
+                        is_zip = str(q.get("file_name", "")).lower().endswith(".zip")
+                        if q.get("wait_for_processing") == "true" and is_zip:              # as in NOMAD 1.4 and 2.0
+                            self.rfile.read(n)
+                            return self._send(400, {"detail": "`wait_for_processing` can only be used with single "
+                                                              "files, and not with compressed files."})
+                        if mock.running.get(uid, 0) > 0:
+                            self.rfile.read(n)
+                            mock.running[uid] -= 1
+                            return self._send(400, {"detail": "The upload is currently blocked by another process."})
                         self._extract(uid, path, q.get("file_name"))
+                        mock.running[uid] = mock.busy
                         return self._send(200, {"upload_id": uid, "data": {"upload_id": uid}})
                 return self._send(400, {"detail": "unknown"})
+
+            def _busy(self, uid):
+                n = mock.running.get(uid, 0)
+                mock.running[uid] = max(0, n - 1)
+                return n > 0
 
             def _extract(self, uid, folder, file_name=None):
                 n = int(self.headers.get("Content-Length", 0) or 0)

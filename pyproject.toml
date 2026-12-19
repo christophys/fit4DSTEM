@@ -20,6 +20,7 @@ dependencies = [
     "ase",
     "ipywidgets>=8",
     "pyyaml",
+    "paramiko>=3",            # direct start of cluster jobs from the dashboard (SSH)
 ]
 
 [project.scripts]

@@ -60,9 +60,11 @@ def _html_ok(msg, ok=True):
 
 
 class Job:
-    """Runs a function in a background thread with a progress bar, remaining time and a stop button."""
+    """Runs a function in a background thread with a progress bar, remaining time and a stop button.  One Job runs
+    one thing at a time; the dashboard has two (computations here, and NOMAD / cluster transfers), which can run at
+    the same time."""
 
-    def __init__(self):
+    def __init__(self, name="", hidden=False):
         self.bar = W.FloatProgress(min=0, max=1, layout=W.Layout(width="420px"))
         self.msg = W.HTML()
         self.stop_btn = W.Button(description="stop", icon="stop", button_style="danger", disabled=True,
@@ -70,7 +72,9 @@ class Job:
         self.stop_btn.on_click(lambda _: self._stop())
         self._stop_flag = False
         self.thread = None
-        self.box = W.HBox([self.bar, self.stop_btn, self.msg])
+        self.box = W.HBox(([W.HTML(f"<b>{name}</b>", layout=W.Layout(width="150px"))] if name else [])
+                          + [self.bar, self.stop_btn, self.msg])
+        self.box.layout.display = "none" if hidden else ""
         self.t0 = 0
 
     def _stop(self):
@@ -89,8 +93,9 @@ class Job:
         return self.thread is not None and self.thread.is_alive()
 
     def run(self, fn, done=None, err=None, block=False):
+        self.box.layout.display = ""
         if self.busy():
-            self.msg.value = _html_ok("another computation is running", False)
+            self.msg.value = _html_ok("still running: wait, or press stop", False)
             return
         self._stop_flag = False
         self.stop_btn.disabled = False
@@ -124,11 +129,15 @@ class App:
     """The GUI.  ``data_dir``: folder shown in the file browser (and searched for libraries); ``work_dir``: where
     results are written; ``server_mode``: no access to other folders of the server (NOMAD dashboard)."""
 
-    def __init__(self, data_dir=None, work_dir=None, server_mode=False):
+    def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
+                 trusted_hosts=None):
         self.data_dir = os.path.abspath(data_dir or os.getcwd())
         self.work_dir = os.path.abspath(work_dir or os.path.join(os.getcwd(), "fit4dstem_results"))
         os.makedirs(self.work_dir, exist_ok=True)
         self.server_mode = server_mode
+        # direct start on the cluster (tab 5): only through https, only to these hosts (empty: any), host keys
+        self.secure, self.allowed_hosts, self.trusted = secure, list(allowed_hosts or []), dict(trusted_hosts or {})
+        self.cluster = self.staged = None
         env = self._env_lib_dirs()
         self.lib_dir = env[0] if env else (self.work_dir if server_mode else self.data_dir)
         self.session_libs = {}           # name -> Library built / uploaded / loaded in this session
@@ -156,7 +165,9 @@ class App:
         self.depth_results = []
         self.generated_files = []
         self.nomad_ctx = {}
-        self.job = Job()
+        # two things can run at the same time: computations on the data here, and NOMAD / cluster transfers
+        self.job = Job("computation here")
+        self.job_hpc = Job("NOMAD, cluster", hidden=True)
         self.log_box = W.Textarea(layout=W.Layout(width="98%", height="110px"))
         self._build()
         self._lib_dir_note()
@@ -181,7 +192,7 @@ class App:
         head = W.HTML(f"<h3 style='margin:4px 0'>fit4dstem {__version__} – 4D-STEM CBED maps of ferroelectric "
                       f"superlattices</h3><small>thickness · tilt · Ti displacement · strain · field · NXem/NOMAD"
                       f"</small>")
-        self.ui = W.VBox([head, self.tabs, self.job.box, W.HTML("<b>log</b>"), self.log_box])
+        self.ui = W.VBox([head, self.tabs, self.job.box, self.job_hpc.box, W.HTML("<b>log</b>"), self.log_box])
 
     # ================================================================== tab 1
     def _tab_load(self):
@@ -558,7 +569,7 @@ class App:
             self._status(self.w_nm_status, f"downloaded to {local}")
             self.log(f"downloaded {v[1]} -> {local}")
             self._lib_refresh()
-        self.job.run(work, err=lambda e: self._status(self.w_nm_status, str(e), False))
+        self.job_hpc.run(work, err=lambda e: self._status(self.w_nm_status, str(e), False))
 
     # ================================================================== tab 2
     def _tab_calibrate(self):
@@ -981,15 +992,20 @@ class App:
         self._bg_settings(self.cal)
         name = self._cal_name()
 
-        def work():
-            os.makedirs(os.path.join(self.work_dir, "calibrations"), exist_ok=True)
-            p = os.path.join(self.work_dir, "calibrations", name + self.CAL_EXT)
+        os.makedirs(os.path.join(self.work_dir, "calibrations"), exist_ok=True)
+        p = os.path.join(self.work_dir, "calibrations", name + self.CAL_EXT)
+        try:
             self.cal.save(p)
             pj = os.path.join(self.work_dir, "calibration.json")
             with open(pj, "w") as f:
                 json.dump(self.cal.to_dict(), f, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist")
                           else str(o))
-            self.generated_files.append(p)
+        except Exception as e:                                       # noqa: BLE001
+            self.log(f"calibration not saved: {e}")
+            return
+        self.generated_files.append(p)
+
+        def work():                                     # NOMAD: in the background, next to computations here
             msg = f"calibration saved: {p}"
             try:
                 r = self.project.store([p], default_name=name) if self.project.connected else None
@@ -1002,7 +1018,7 @@ class App:
                 msg += " (choose a NOMAD project in tab 1 to store it there too)"
             self.log(msg)
             self._list_cal()
-        self.job.run(work)
+        self.job_hpc.run(work)
 
     def _nomad_api(self):
         from . import nomad_hpc as nh
@@ -1642,9 +1658,10 @@ class App:
         self.job.run(work)
 
     # ------------------------------------------------------------------ libraries: store
-    def _lib_store(self, name, lib, targets=None, progress=None, stop=None):
+    def _lib_store(self, name, lib, targets=None, progress=None, stop=None, job=None):
         """Store a library as ticked (library folder, NOMAD project, download).  Returns a list of messages;
-        raises if every chosen target failed."""
+        raises if every chosen target failed.  job: the Job whose progress bar is used."""
+        job = job or self.job
         targets = targets or {"dir": self.w_st_dir.value, "nomad": self.w_st_nomad.value, "dl": self.w_st_dl.value}
         if not any(targets.values()):
             return ["not stored (nothing ticked): kept in this session only"]
@@ -1653,7 +1670,7 @@ class App:
         def payload():
             nonlocal data
             if data is None:
-                self.job.progress(0, f"serializing {name}")
+                job.progress(0, f"serializing {name}")
                 data = lib.to_bytes()
             return data
         if targets.get("dir"):
@@ -1677,7 +1694,7 @@ class App:
                 t0 = time.time()
 
                 def prog(sent, size):
-                    self.job.progress(sent / max(size, 1), f"to NOMAD: {sent / 1e6:.0f} of {size / 1e6:.0f} MB "
+                    job.progress(sent / max(size, 1), f"to NOMAD: {sent / 1e6:.0f} of {size / 1e6:.0f} MB "
                                                            f"({sent / max(time.time() - t0, 1e-3) / 1e6:.1f} MB/s)")
                 p = put_bytes(url, token, payload(), uid, self.w_st_nomad_folder.value.strip(), name, progress=prog)
                 done.append(f"stored in NOMAD project <a href='{gui_url(url, uid)}' target='_blank' rel='noopener'>{uid}</a>"
@@ -1688,7 +1705,7 @@ class App:
             try:
                 if self.downloader is None:
                     raise RuntimeError("download needs ipyvuetify")
-                n = self.downloader.send(payload(), name, stop=stop, progress=lambda s, t: self.job.progress(
+                n = self.downloader.send(payload(), name, stop=stop, progress=lambda s, t: job.progress(
                     s / max(t, 1), f"to your computer: {s / 1e6:.0f} of {t / 1e6:.0f} MB"))
                 done.append(f"downloaded to your computer: {name} ({n / 1e6:.0f} MB; see the browser's downloads)")
             except InterruptedError:
@@ -1711,7 +1728,8 @@ class App:
         if not name:
             self._status(self.w_st_status, "no library in this session (build, upload or load one)", False)
             return
-        self.job.run(lambda: self._lib_store(name, self.session_libs[name], stop=self.job.stopped))
+        self.job_hpc.run(lambda: self._lib_store(name, self.session_libs[name], stop=self.job_hpc.stopped,
+                                                 job=self.job_hpc))
 
     def _lib_upload_job(self, info, chunk=8 << 20):
         """Libraries from the user's computer: read into memory, kept in the session and stored as ticked (library
@@ -2932,7 +2950,7 @@ class App:
             link = f" · <a href='{r['gui_url']}' target='_blank'>open in NOMAD</a>" if r.get("gui_url") else ""
             self.w_nm_status4.value = _html_ok(f"{r['files']} file(s) uploaded to {r['upload_id']}/{r['folder']}") \
                 + link
-        self.job.run(work, err=lambda e: self._status(self.w_nm_status4, str(e), False))
+        self.job_hpc.run(work, err=lambda e: self._status(self.w_nm_status4, str(e), False))
 
 
     # ================================================================== tab 5: GPU cluster (via NOMAD)
@@ -3031,7 +3049,11 @@ class App:
         self.w_g_maxn = it(2, 0, 64, "max nodes per job", tip="0: no limit")
         self.w_g_gpn = it(2, 1, 16, "GPUs per node")
         self.w_g_tpg = it(4, 1, 16, "tasks per GPU")
-        self.w_g_time = tx("3-00:00:00", "time limit per epoch", tip="SLURM --time (days-hh:mm:ss)")
+        self.w_g_time = tx("3-00:00:00", "time limit per job", tip="SLURM --time (days-hh:mm:ss); a job runs epoch "
+                                                                    "after epoch and submits its continuation 15 min "
+                                                                    "before the limit")
+        self.w_g_epj = it(0, 0, 100, "epochs per job", tip="0: as many as fit into the time limit; 1: one job per "
+                                                           "epoch (chain)")
         self.w_g_cpus = it(2, 1, 64, "CPUs per task")
         self.w_g_mem = tx("4G", "memory per CPU")
         self.w_g_account = tx("", "account", ph="(none)")
@@ -3054,6 +3076,33 @@ class App:
         self.w_g_days = it(30, 1, 365, "token valid (days)", tip="the cluster fetches and pushes with this token")
         self.w_g_chunk = it(32, 1, 1024, "chunk size (MB)", tip="NOMAD limits the size of one request")
         self.w_g_host = tx("hpc", "ssh host (your computer)")
+        self.w_g_clean = W.Checkbox(value=True, description="free the space on the cluster afterwards", indent=False,
+                                    layout=W.Layout(width="360px"))
+        self.w_g_jtok = W.Password(description="token for the cluster", placeholder="automatic", style=_S,
+                                   layout=W.Layout(width="420px"))
+        # direct start: SSH login from the dashboard
+        self.w_g_lib = W.VBox(self._ssh_library())
+        self.w_g_shost = tx(os.environ.get("FIT4DSTEM_SSH_HOST", ""), "login node of the cluster", "420px",
+                            "hpc.example.org")
+        self.w_g_user = tx("", "user name")
+        self.w_g_pass = W.Password(description="password", style=_S, layout=W.Layout(width="260px"))
+        self.w_g_code = W.Password(description="one-time code", placeholder="only if asked for", style=_S,
+                                   layout=W.Layout(width="260px"))
+        self.w_g_trust = W.Checkbox(value=False, description="the fingerprint is correct", indent=False,
+                                    layout=W.Layout(display="none"))
+        self.w_g_ssh = W.HTML()
+        self.w_g_out = W.Textarea(layout=W.Layout(width="98%", height="170px"), disabled=True)
+
+        def hbtn(text, fn, icon, style="", width="200px"):
+            b = W.Button(description=text, icon=icon, button_style=style, layout=W.Layout(width=width))
+            b.on_click(lambda _: self.job_hpc.run(fn, err=lambda e: self._status(self.w_g_ssh, str(e), False)))
+            return b
+        b_lo = W.Button(description="log out", icon="sign-out", layout=W.Layout(width="110px"))
+        b_lo.on_click(lambda _: self._g_logout())
+        g_row = W.HBox([hbtn("log in and start", self._g_submit, "paper-plane", "primary"),
+                        hbtn("queue and log", self._g_queue, "refresh", width="150px"),
+                        hbtn("cancel the job", self._g_cancel, "ban", width="150px"),
+                        hbtn("delete data of the job", self._g_clean, "trash", width="200px"), b_lo])
         self.w_g_go = W.Button(description="prepare the package and store it in NOMAD", icon="cloud-upload",
                                button_style="primary", layout=W.Layout(width="360px"))
         self.w_g_go.on_click(lambda _: self._g_prepare())
@@ -3082,12 +3131,33 @@ class App:
             W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
             sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
             W.HBox([self.w_g_strain, self.w_g_central]),
-            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time]),
+            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time, self.w_g_epj]),
             W.HBox([self.w_g_nodes, self.w_g_maxn, self.w_g_gpn, self.w_g_tpg]),
             W.HBox([self.w_g_cpus, self.w_g_mem, self.w_g_account]), W.HBox([self.w_g_modules, self.w_g_venv]),
             W.HBox([self.w_g_email, self.w_g_name]), W.HBox([self.w_g_spv]), self.w_g_info,
             sec("6 NOMAD and start"), W.HBox([self.w_g_target, self.w_g_folder]),
-            W.HBox([self.w_g_days, self.w_g_chunk, self.w_g_host]), self.w_g_go, self.w_g_status, self.w_g_cmd])
+            W.HBox([self.w_g_days, self.w_g_chunk, self.w_g_jtok]),
+            W.HTML("<small><b>token for the cluster</b>: leave empty to have one made (a personal access token for "
+                   "uploads only, or an app token). If your NOMAD does not allow that: NOMAD profile menu &gt; "
+                   "Settings &gt; Tokens, new token with the scopes uploads:read and uploads:write, and paste it "
+                   "here. It becomes part of the start script only, never of the stored job.</small>"),
+            self.w_g_clean,
+            W.HTML("<small><b>free the space on the cluster afterwards</b>: when all epochs are done, every result is "
+                   "read back from NOMAD and compared byte by byte (missing or different files are sent again). Only "
+                   "if all are identical, the data set, the results and the inputs of the job are deleted on the "
+                   "cluster. Settings, scripts, code and logs stay, and so does a data set that another job there "
+                   "still uses. <i>delete data of the job</i> (section 7) does the same for a job that is already "
+                   "finished.</small>"),
+            self.w_g_go, self.w_g_status,
+            sec("7 Start on the cluster"),
+            W.HTML("<small>Log in from here: the password (and one-time code) is used for this login only and is "
+                   "not stored. The computer that runs this dashboard must reach the login node. The start script "
+                   "runs detached on the login node, so closing the dashboard does not stop it.</small>"),
+            self.w_g_lib, W.HBox([W.VBox([self.w_g_shost, self.w_g_user]), W.VBox([self.w_g_pass, self.w_g_code])]),
+            self.w_g_trust, g_row, self.w_g_ssh, self.w_g_out,
+            W.HTML("<small><b>Or start it from your computer</b> (ssh key, VPN): run this command in a terminal. It "
+                   "contains an access token, so do not pass it on.</small>"),
+            self.w_g_host, self.w_g_cmd])
 
     def _g_slurm(self):
         nodes, maxn = int(self.w_g_nodes.value), int(self.w_g_maxn.value)
@@ -3098,7 +3168,7 @@ class App:
         return dict(nodes=nodes, max_nodes=maxn or None, gpus_per_node=int(self.w_g_gpn.value),
                     tasks_per_gpu=int(self.w_g_tpg.value), partition=self.w_g_part.value.strip(),
                     gres_type=self.w_g_gres.value.strip(), cpus_per_task=int(self.w_g_cpus.value),
-                    mem_per_cpu=self.w_g_mem.value.strip(), time=self.w_g_time.value.strip(),
+                    mem_per_cpu=self.w_g_mem.value.strip(), time=self.w_g_time.value.strip(), epochs_per_job=int(self.w_g_epj.value),
                     account=self.w_g_account.value.strip(), env_setup=env + f"source {venv}/bin/activate",
                     job_name=self._g_job_name())
 
@@ -3127,7 +3197,7 @@ class App:
                 sy, sx = self.ds.scan_shape
                 a = (cr.MATERIALS["BaTiO3"].a / 10) / max(float(self.w_step.value or 0.3), 1e-3)
                 n_cols = sy * sx / a ** 2
-            msg = f"= <b>{gpus} GPU(s)</b>, {tasks} tasks per epoch job"
+            msg = f"= <b>{gpus} GPU(s)</b>, {tasks} tasks per job"
             if maxn and int(self.w_g_nodes.value) > maxn:
                 msg += f" — <span style='color:#b00020'>more nodes than allowed ({maxn})</span>"
             if n_cols:
@@ -3148,8 +3218,10 @@ class App:
                            f"{self._g_spline_days(n_cols, spv0, gpus):.1f} days")
                         + ")")
                 if hi > lim:
-                    msg += (f" — <span style='color:#b00020'>an epoch may need more than the time limit "
-                            f"({lim:.0f} h): it is continued by the next job (./submit.sh)</span>")
+                    msg += (f" — an epoch may need more than the time limit ({lim:.0f} h): the job submits its "
+                            f"continuation, which carries on where it stopped")
+                elif lim > 0 and int(self.w_g_epj.value) != 1:
+                    msg += f"; ≈ {max(1, int(lim / max(hi, 1e-6)))}+ finest epochs per job"
             self.w_g_info.value = f"<small>{msg}</small>"
         except Exception:  # noqa: BLE001
             self.w_g_info.value = ""
@@ -3265,7 +3337,7 @@ class App:
                 raise ValueError("no NOMAD login: use the dashboard in NOMAD or enter an API token in tab 1")
             sy, sx = self.ds.scan_shape
             region = self._roi(self.w_g_region.value, (sy, sx)) or (0, sy, 0, sx)
-            self.job.progress(0.05, "initial 3D model")
+            self.job_hpc.progress(0.05, "initial 3D model")
             sm, model, bto, src = self._g_initial_model(region)
             meta = model.libs[bto].meta
             sim = dict(materials=[bto, "SrTiO3" if "SrTiO3" in model.names else bto], zone=meta["zone"],
@@ -3302,22 +3374,25 @@ class App:
             cnt = None
             if self.cal.counts_map is not None and self.cal.counts_map.shape == (sy, sx):
                 cnt = self.cal.counts_map
-            self.job.progress(0.15, "job folder")
+            self.job_hpc.progress(0.15, "job folder")
             _tar, P = hj.export_job(job_dir, "data/" + os.path.basename(data_path), self.cal, dict(model.libs), sm,
                                     region, sim, opt, sch, sl, email=self.w_g_email.value.strip() or None,
                                     dataset_name=os.path.basename(data_path),
                                     seconds_per_visit=float(self.w_g_spv.value or 0) or None, nomad=nomad,
-                                    total_counts_map=cnt, with_code=True, experiment=self.w_pt_exp.value)
+                                    total_counts_map=cnt, with_code=True, experiment=self.w_pt_exp.value,
+                                    cleanup=self.w_g_clean.value)
             t0 = time.time()
 
             def prog(sent, total):
-                self.job.progress(0.2 + 0.75 * sent / max(total, 1), f"storing in NOMAD: {sent / 1e6:.1f} of "
+                self.job_hpc.progress(0.2 + 0.75 * sent / max(total, 1), f"storing in NOMAD: {sent / 1e6:.1f} of "
                                   f"{total / 1e6:.1f} MB ({sent / 1e6 / max(time.time() - t0, 1e-3):.1f} MB/s)")
             r = hj.stage_in_nomad(job_dir, url, token, upload, folder, data_upload, data_path,
                                   chunk_mb=int(self.w_g_chunk.value), host=self.w_g_host.value.strip() or "hpc",
                                   modules=self.w_g_modules.value.strip(), venv=self.w_g_venv.value.strip(),
-                                  token_days=int(self.w_g_days.value), progress=prog, log=self.log)
+                                  token_days=int(self.w_g_days.value), progress=prog, log=self.log,
+                                  job_token=self.w_g_jtok.value)
             self.w_g_cmd.value = r["command"]
+            self.staged = dict(r, name=name)
             from .nomad_project import gui_url
             link = gui_url(url, upload)
             n_fine = sum(p["kind"] == "finest" for p in P)
@@ -3325,14 +3400,116 @@ class App:
                 f"package stored in NOMAD upload {upload}, folder <code>{html.escape(folder)}</code> ({r['files']} "
                 f"files, {r['requests']} request(s) of ≤ {int(self.w_g_chunk.value)} MB); {len(P)} epochs "
                 f"({len(P) - n_fine} coarse, {n_fine} on the finest grid), start values: {src}. "
-                f"<b>Run the command below on your computer</b> (PowerShell, cmd or a Linux/macOS terminal with "
-                f"ssh access to <code>{html.escape(self.w_g_host.value)}</code>): it copies the job and the data "
-                f"set to the cluster and submits the epochs; running it again resumes. Results of every epoch: "
+                f"<b>Start it</b> with the button below (log in to the cluster from here), or run the command at "
+                f"the bottom on your computer (PowerShell, cmd or a Linux/macOS terminal with ssh access to "
+                f"<code>{html.escape(self.w_g_host.value)}</code>): it copies the job and the data set to the "
+                f"cluster and submits the epochs; running it again resumes. Results of every epoch: "
                 f"<code>{html.escape(folder)}/results</code>"
                 + (f" · <a href='{link}' target='_blank' rel='noopener'>open the project</a>" if link else "")
-                + f". The command contains an access token valid for {r['token_days']:.0f} days: do not share it.")
+                + f". The cluster uses {r['token_kind']}, valid "
+                + ("until the date set in NOMAD" if r["token_days"] is None else f"for {r['token_days']:.0f} days")
+                + "; the command contains it: do not share it.")
             self.log(f"GPU job {name}: stored in NOMAD {upload}/{folder}; start command shown in tab 5")
-        self.job.run(work, err=lambda e: self._status(self.w_g_status, str(e), False))
+        self.job_hpc.run(work, err=lambda e: self._status(self.w_g_status, str(e), False))
+
+    # ------------------------------------------------------------------ direct start on the cluster (SSH)
+    def _ssh_library(self):
+        """Nothing if the SSH library is there; else a note, and a button that installs it (own computer only)."""
+        from .submit import has_ssh
+        if has_ssh():
+            return []
+        t = ("<b style='color:#b00020'>The Python package 'paramiko' (SSH) is missing here</b>; it is needed for the "
+             "direct login. ")
+        if self.server_mode:
+            return [W.HTML(t + "Please ask the administrators of this NOMAD installation to install it, or use the "
+                               "command below.")]
+        self.w_g_libst = W.HTML()
+        b = W.Button(description="install paramiko", icon="download", button_style="warning",
+                     layout=W.Layout(width="200px"))
+        b.on_click(lambda _: self.job_hpc.run(self._install_ssh,
+                                              err=lambda e: self._status(self.w_g_libst, str(e), False)))
+        return [W.HTML(t + "Install it with this button, or use the command below."), b, self.w_g_libst]
+
+    def _install_ssh(self):
+        from .submit import install_ssh
+        self.job_hpc.progress(.3, "installing paramiko")
+        install_ssh(self.log)
+        self._status(self.w_g_libst, "installed; you can log in now")
+        self.w_g_lib.children = [self.w_g_libst]
+
+    def _g_login(self):
+        from .submit import Cluster, SubmitError, UnknownHost
+        if self.cluster is not None and self.cluster.connected:
+            return self.cluster
+        if not self.secure:
+            raise SubmitError("this page was not loaded through https: a password entered here could be read on the "
+                              "way. Use the start command below.")
+        c = Cluster(self.w_g_shost.value, self.w_g_user.value.strip(), self.trusted)
+        if self.allowed_hosts and c.host not in self.allowed_hosts:
+            raise SubmitError("this dashboard may only connect to: " + ", ".join(self.allowed_hosts))
+        pending = getattr(self, "_pending_key", None)
+        if self.w_g_trust.value and pending and pending[0] == c.label:
+            self.trusted[c.label] = pending[1]
+        if not self.w_g_pass.value:
+            raise SubmitError("enter your password for the cluster")
+        self.job_hpc.progress(0.05, f"connecting to {c.label}")
+        try:
+            c.connect(self.w_g_pass.value, self.w_g_code.value)
+        except UnknownHost as e:
+            self._pending_key = (e.host, e.fingerprint)
+            self.w_g_trust.value, self.w_g_trust.layout.display = False, ""
+            raise SubmitError(f"{e}. Compare the fingerprint with the one published by your computing centre, tick "
+                              "the box below and press the button again. Your password has not been sent.") from None
+        finally:
+            self.w_g_code.value = ""
+        self.w_g_pass.value = ""
+        self.w_g_trust.layout.display = "none"
+        self.cluster = c
+        self.log(f"logged in to {c.label} as {c.user}")
+        return c
+
+    def _g_staged_name(self):
+        if self.staged is None:
+            raise ValueError("store the job in NOMAD first (section 6)")
+        return self.staged["name"]
+
+    def _g_submit(self):
+        name = self._g_staged_name()
+        c = self._g_login()
+        lines = []
+
+        def line(t):
+            lines.append(t)
+            self.w_g_out.value = "\n".join(lines[-200:])
+            self.job_hpc.progress(min(.95, .1 + len(lines) / 60), t[:80])
+        c.start(self.staged["script"], name, line, self.job_hpc.stopped)
+        self._status(self.w_g_ssh, f"started on {c.host}: the results of every epoch go to the NOMAD project "
+                                   f"(folder of the job, results/)")
+        self.log(f"GPU job {name}: started on {c.host}")
+
+    def _g_queue(self):
+        name = self.staged["name"] if self.staged else self._g_job_name()
+        self.w_g_out.value = self._g_login().status(name)
+        self._status(self.w_g_ssh, "updated " + time.strftime("%H:%M:%S"))
+
+    def _g_cancel(self):
+        name = self.staged["name"] if self.staged else self._g_job_name()
+        self._status(self.w_g_ssh, self._g_login().cancel(name) or "no jobs to cancel")
+
+    def _g_clean(self):
+        name = self.staged["name"] if self.staged else self._g_job_name()
+        c = self._g_login()
+        self.job_hpc.progress(.3, "comparing the results with those in NOMAD")
+        self.w_g_out.value = out = c.clean(name)
+        last = out.strip().splitlines()[-1] if out.strip() else "no answer"
+        self._status(self.w_g_ssh, last, "nothing was deleted" not in last)
+
+    def _g_logout(self):
+        if self.cluster is not None:
+            self.cluster.close()
+        self.cluster, self.w_g_pass.value = None, ""
+        self._status(self.w_g_ssh, "logged out")
+
 
 def main(data_dir=None, work_dir=None):
     """Display the app in a notebook."""
