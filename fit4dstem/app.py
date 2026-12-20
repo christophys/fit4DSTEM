@@ -3114,11 +3114,12 @@ class App:
         def sec(t):
             return W.HTML(f"<b>{t}</b>")
         return W.VBox([
-            W.HTML("The whole field of view is reconstructed on a GPU cluster: one averaged pattern per line along "
-                   "the layers, then halves, quarters, … down to one pattern per unit-cell column, then epochs on "
-                   "the finest grid (parametrized ptychography with back-propagated gradients). Prepare it here; "
-                   "the package goes into the NOMAD project, the cluster fetches it and the data set from NOMAD "
-                   "(in chunks) and pushes the maps of every epoch back to the same project."),
+            W.HTML("The whole field of view is reconstructed on a GPU cluster (parametrized ptychography with "
+                   "back-propagated gradients): start values from line fits (thickness, tilt gradient, perfect "
+                   "crystal), then, with the schedule <i>spline</i>, Ti displacements and tilt on a coarse "
+                   "cubic-spline grid, then epochs per unit-cell column. Prepare it here; the package goes into the "
+                   "NOMAD project, the cluster fetches it and the data set from NOMAD (in chunks) and pushes the "
+                   "maps of every epoch back to the same project."),
             sec("1 Calibration (tab 2) and start values (tab 3)"), W.HBox([b_chk, b_lat, b_bg, b_full]),
             self.w_g_check,
             sec("2 Sample model"), W.HBox([self.w_g_region, self.w_g_init]),
