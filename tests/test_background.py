@@ -76,9 +76,8 @@ def test_dashboard_stores_and_loads_calibration_in_nomad(tmp_path):
     m = MockNomad()
     a = App(data_dir=str(tmp_path), work_dir=str(tmp_path / "w"))
     a.job.run = a.job_hpc.run = lambda fn, done=None, err=None, block=False: fn()
-    a.project.url, a.project.token = m.url, TOKEN
-    a.project.refresh()
-    a.project.w_sel.value = "U1"
+    assert a.source.connect(url=m.url, token=TOKEN)
+    a.source.w_proj.value = "U1"
     cal = calm.Calibration(det_shape=(64, 64), radius_px=5.0, bg_sigma=7.0)
     cal.centre_map = np.zeros((4, 4, 2))
     a.cal = cal

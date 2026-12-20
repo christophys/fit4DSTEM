@@ -82,7 +82,7 @@ def test_store_disk_full_nomad_and_reload(tmp_path, monkeypatch, mock):
     monkeypatch.setenv("FIT4DSTEM_NOMAD_API", mock.url)
     a = make_app({"Authorization": "Bearer " + TOKEN}, {}, "/nomad-oasis/dashboards/fit4dstem",
                  work_dir=str(tmp_path / "w"))
-    a.project.w_sel.value = "U1"
+    a.source.w_proj.value = "U1"
     lib = small_lib()
     name = "lib_SrTiO3_100_60kV_8.0mrad.h5"
     a.session_libs[name] = lib

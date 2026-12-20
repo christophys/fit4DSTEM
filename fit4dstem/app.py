@@ -39,7 +39,7 @@ from . import nxem
 from . import plots
 from . import reference as ref
 from . import strain as st
-from .nomad import NOMAD_URLS, NomadClient, NomadError, default_results_folder
+from .nomad import NomadClient, default_results_folder
 
 _S = {"description_width": "150px"}
 # layouts are widgets too: one new instance per use (a shared module-level instance belongs to no
@@ -237,119 +237,87 @@ class App:
         self.w_prev.on_click(lambda _: self._preview())
         self.w_prev_img = self._img("420px")
         self.w_vimg = self._img("420px")
-        # NOMAD
-        nomad = self._nomad_box()
-        upload = self._upload_box()
+        # NOMAD and the user's computer: the data source panel shared by the NOMAD dashboards
+        self._nomad_state()
+        self._source_box()
+        here = ("<b>Files of this session</b> (uploaded above) — choose one and open it" if self.server_mode else
+                "<b>Files of this computer</b>")
         return W.VBox([
-            W.HTML("<b>Local files</b> (HDF5, NeXus/NXem, Nion Swift .h5/.ndata, .npy, other formats via "
-                   "RosettaSciIO). Data are read lazily: only the frames needed are loaded."),
-            W.HBox([self.w_dir, self.w_up, self.w_refresh]), self.w_files, upload,
+            self.source.box,
+            W.HTML(here + " (HDF5, NeXus/NXem, Nion Swift .h5/.ndata, .npy, other formats via RosettaSciIO). Data "
+                   "are read lazily: only the frames needed are loaded.", layout=W.Layout(margin="8px 0 0 0")),
+            W.HBox([self.w_dir, self.w_up, self.w_refresh]), self.w_files,
             W.HBox([self.w_dsp, self.w_bin]), W.HBox([self.w_open, self.w_open_ref]), self.w_info, self.w_info_ref,
-            nomad,
             W.HTML("<b>Acquisition parameters</b> (read from the file where available; please check)"),
             W.HBox([self.w_E, self.w_alpha]), W.HBox([self.w_step, self.w_gain]), self.w_zone, *mats,
             W.HBox([self.w_prev_n, self.w_prev]), W.HBox([self.w_prev_img, self.w_vimg]),
         ])
 
-    def _upload_box(self):
-        """Upload from the user's computer (server mode: Solara / NOMAD dashboard): chunked transfer with progress
-        into the session folder; the file then appears in the list above (open it as specimen or reference)."""
-        from .nomad_project import ProjectPicker, upload_button
-        self.w_upload_progress = W.HTML()
-        self.w_upload = None
+    def _source_box(self):
+        """Tab 1, top: NOMAD (instance, API token, project, file tree) and files from the user's computer --
+        the panel of emingest.datasource, the same in all NOMAD dashboards."""
+        from emingest.datasource import DataSource
         self._stored = {}
-        self.project = ProjectPicker(folder="4dstem_data", on_change=self._project_changed)
-        if not self.server_mode:
-            return W.VBox([])
-        self.w_upload = upload_button(accept=",".join(fio.EXTENSIONS), label="Upload 4D-STEM data file(s)")
-        if self.w_upload is None:                          # ipyvuetify not available
-            return W.VBox([])
-        self.w_upload.observe(lambda ch: ch["new"] and threading.Thread(
-            target=self._stream_job, args=(list(ch["new"]),), daemon=True).start(), names="file_info")
-        return W.VBox([self.project.box,
-                       W.HBox([W.HTML("<b>From your computer:</b>", layout=W.Layout(width="150px")),
-                               W.Box([self.w_upload], layout=W.Layout(width="400px"))]),
-                       W.HTML("<small>transferred in chunks (no size limit); for data sets of many GB, loading "
-                              "lazily from a NOMAD upload (below) is faster</small>"), self.w_upload_progress])
+        self.source = DataSource(
+            what="4D-STEM data", accept=fio.EXTENSIONS, server_mode=self.server_mode, work_dir=self.work_dir,
+            default_folder="4dstem_data", open_label="open as specimen data", on_nomad=lambda sel: self._src_open(
+                sel, False), on_local=self._src_local,
+            open_tooltip="read the selected file lazily from NOMAD (HTTP range requests: only the frames needed "
+                         "are transferred)",
+            help_html="<p style='margin:2px 0'><b>fit4DSTEM</b>: files in NOMAD are read lazily (HDF5, NeXus, "
+                      "Nion .h5), which is much faster than uploading data sets of many GB. Files from your computer "
+                      "appear in the list below: open them as specimen data or vacuum reference there. "
+                      "Calibrations, libraries and results go into the same project.</p>")
+        self.source.add_action("open as vacuum reference", lambda sel: self._src_open(sel, True), icon="cloud")
+        self.source.add_action("download (libraries …)", self._src_download, icon="download",
+                               tooltip="download the selected files (e.g. libraries, small files) into the work "
+                                       "folder")
+        self.source.on_connect.append(self._src_connected)
+        self.source.on_project.append(self._project_changed)
+
+    def _src_connected(self, src):
+        """The panel is connected: the NOMAD settings used for results, libraries and cluster jobs."""
+        self.w_nm_url.value = "custom"
+        self.w_nm_custom.value = src.url
+        self.w_nm_token.value = src.token
 
     def _project_changed(self, upload_id):
         """The chosen NOMAD project is also where the results go (tab 4)."""
-        if upload_id:
-            self.w_nm_upload.value = upload_id
+        self.w_nm_upload.value = upload_id or ""
         if hasattr(self, "w_lib"):
             self._lib_refresh()
 
-    def _store_in_project(self, paths):
-        """Put the uploaded files into the chosen NOMAD project (a new one is created if chosen).
-        Returns (result of ProjectPicker.store or None, error message)."""
-        if not self.project.connected or not paths:
-            return None, ""
-        t0 = time.time()
-
-        def prog(sent, size):
-            self.w_upload_progress.value = (
-                f"<span style='color:#1565c0'>storing in the NOMAD project: {100 * sent / max(size, 1):.0f} % "
-                f"({sent / 1e6:.1f} of {size / 1e6:.1f} MB, {sent / max(time.time() - t0, 1e-3) / 1e6:.1f} "
-                f"MB/s)</span>")
-        try:
-            r = self.project.store(paths, progress=prog, tmp_dir=self.work_dir,
-                                   default_name=os.path.splitext(os.path.basename(paths[0]))[0])
-        except Exception as e:  # noqa: BLE001
-            return None, str(e)
-        if r:
-            self._project_changed(r["upload_id"])
-            for p, up in zip(paths, r["paths"]):
-                self._stored[os.path.abspath(p)] = {"url": r["url"], "upload_id": r["upload_id"], "path": up}
-        return r, ""
-
-    def _stream_job(self, info, chunk=8 << 20):
-        files = self.w_upload.get_files(timeout=300)
-        total = sum(int(f["size"]) for f in info) or 1
-        done, t0 = 0, time.time()
-        dest = os.path.join(self.work_dir, "uploads")
-        os.makedirs(dest, exist_ok=True)
-        paths = []
-        try:
-            for k, f in enumerate(files):
-                name = os.path.basename(f["name"]) or f"upload_{k}"
-                size, got = int(f["size"]), 0
-                path = os.path.join(dest, name)
-                with open(path, "wb") as fo:
-                    while got < size:
-                        b = f["file_obj"].read(min(chunk, size - got))
-                        if not b:
-                            break
-                        fo.write(b)
-                        got += len(b)
-                        done += len(b)
-                        rate = done / max(time.time() - t0, 1e-3) / 1e6
-                        self.w_upload_progress.value = (
-                            f"<span style='color:#1565c0'>⬆ uploading <b>{html.escape(name)}</b>"
-                            f"{f' ({k + 1} of {len(files)})' if len(files) > 1 else ''}: {100 * got / max(size, 1):.0f} % "
-                            f"({got / 1e6:.1f} of {size / 1e6:.1f} MB, {rate:.1f} MB/s)</span>"
-                            f"<progress value='{done}' max='{total}' style='width:300px;margin-left:8px'></progress>")
-                if got != size:
-                    raise IOError(f"transfer of {name} incomplete ({got} of {size} bytes)")
-                paths.append(path)
-        except Exception as e:  # noqa: BLE001
-            self.w_upload_progress.value = f"<span style='color:crimson'>upload failed: {html.escape(repr(e))}</span>"
-            return
-        stored, err = self._store_in_project(paths)
-        self._browse(dest)
-        if paths:
+    def _src_local(self, paths, stored):
+        """Files transferred from the user's computer: listed below, to be opened as specimen or reference."""
+        self._stored.update(stored)
+        self._browse(os.path.dirname(paths[0]))
+        if ("file", paths[-1]) in [v for _l, v in self.w_files.options]:
             self.w_files.value = ("file", paths[-1])
-        where = ""
-        if err:
-            where = f"<br><span style='color:crimson'>not stored in NOMAD: {html.escape(err)}</span>"
-        elif stored:
-            where = (f"<br><span style='color:green'>stored in NOMAD project <a href='{stored['gui_url']}' "
-                     f"target='_blank' rel='noopener'>{html.escape(stored['upload_id'])}</a>/"
-                     f"{html.escape(stored['folder'])}; the results go there too (tab 4)</span>")
-        self.w_upload_progress.value = (
-            f"<span style='color:green'>✔ uploaded {html.escape(', '.join(os.path.basename(p) for p in paths))} "
-            f"({total / 1e6:.1f} MB in {time.time() - t0:.0f} s) — selected above: press <i>open as specimen data</i> "
-            f"or <i>open as vacuum reference</i></span>" + where)
+        self.source.w_progress.value += ("<br><small>— selected in the list below: press <i>open as specimen "
+                                         "data</i> or <i>open as vacuum reference</i></small>")
         self.log("uploaded " + ", ".join(paths))
+
+    def _src_open(self, sel, is_ref):
+        """A file of the NOMAD project, read lazily."""
+        if len(sel.paths) != 1:
+            raise ValueError("select one file (one data set)")
+        path, uid = sel.paths[0], sel.upload_id
+
+        def work():
+            cl = self._nm_client()
+            ds = fio.open_remote(cl, uid, path, det_bin=self.w_bin.value)
+            if not is_ref:
+                self.nomad_ctx = {"url": cl.url, "upload_id": uid, "path": path}
+            self._set_dataset(ds, is_ref)
+            self._status(self.source.w_nomad_msg, f"opened lazily as {'reference' if is_ref else 'specimen'}: "
+                                                  f"{path}")
+        self.job.run(work, err=lambda e: self._status(self.source.w_nomad_msg, str(e), False))
+
+    def _src_download(self, sel):
+        local = self.source.fetch(sel, os.path.join(self.work_dir, "nomad_downloads"))
+        self._status(self.source.w_nomad_msg, f"downloaded {len(local)} file(s) into the work folder")
+        self.log("downloaded " + ", ".join(local))
+        self._lib_refresh()
 
     def _browse(self, path):
         if self.server_mode and not os.path.abspath(path).startswith(self.data_dir) and \
@@ -452,124 +420,18 @@ class App:
         self.job.run(work)
 
     # ------------------------------------------------------------------ NOMAD (tab 1 and 4)
-    def _nomad_box(self):
-        lay = W.Layout(width="440px")
-        self.w_nm_url = W.Dropdown(options=[("nomad-lab.eu (production)", "production"),
-                                            ("nomad-lab.eu (test)", "test"), ("Oasis: API URL →", "custom")],
-                                   value="production", description="NOMAD", style=_S, layout=lay)
-        self.w_nm_custom = W.Text(placeholder="https://your-oasis/nomad-oasis/api/v1", description="API URL",
-                                  style=_S, layout=lay)
-        self.w_nm_token = W.Password(placeholder="kept for this session only", description="API token", style=_S,
-                                     layout=lay)
-        self.w_nm_upload = W.Text(placeholder="upload ID", description="upload ID", style=_S, layout=lay)
-        self.w_nm_my = W.Button(description="my uploads", icon="list")
-        self.w_nm_uploads = W.Dropdown(options=[], layout=W.Layout(width="330px"))
-        self.w_nm_uploads.observe(lambda ch: ch["new"] and setattr(self.w_nm_upload, "value", ch["new"]),
-                                  names="value")
-        self.w_nm_my.on_click(lambda _: self._nm_list_uploads())
-        self.w_nm_path = W.Text(description="folder", style=_S, layout=lay)
-        self.w_nm_browse = W.Button(description="list files", icon="folder-open")
-        self.w_nm_up = W.Button(description="up", icon="level-up", layout=W.Layout(width="70px"))
-        self.w_nm_list = W.Select(options=[], rows=7, layout=W.Layout(width="640px"))
-        self.w_nm_browse.on_click(lambda _: self._nm_browse())
-        self.w_nm_up.on_click(lambda _: (setattr(self.w_nm_path, "value", "/".join(
-            self.w_nm_path.value.strip("/").split("/")[:-1])), self._nm_browse()))
-        self.w_nm_list.observe(self._nm_select, names="value")
-        self.w_nm_lazy = W.Button(description="open lazily (specimen)", icon="cloud", button_style="primary",
-                                  layout=W.Layout(width="210px"),
-                                  tooltip="read only the frames needed with HTTP range requests (HDF5/NeXus/Nion .h5)")
-        self.w_nm_lazy_ref = W.Button(description="open lazily (reference)", icon="cloud",
-                                      layout=W.Layout(width="210px"))
-        self.w_nm_dl = W.Button(description="download file", icon="download", layout=W.Layout(width="150px"),
-                                tooltip="download (e.g. libraries, small files) into the work folder")
-        self.w_nm_lazy.on_click(lambda _: self._nm_open(False))
-        self.w_nm_lazy_ref.on_click(lambda _: self._nm_open(True))
-        self.w_nm_dl.on_click(lambda _: self._nm_download())
-        self.w_nm_status = W.HTML()
-        box = W.VBox([W.HTML("Data on NOMAD (production, test server or another Oasis): an <b>API token</b> (NOMAD "
-                             "user menu → API tokens, read/write uploads) and the <b>upload ID</b>. Large files are "
-                             "read lazily with HTTP range requests (only the frames needed are transferred)."),
-                      W.HBox([self.w_nm_url, self.w_nm_custom]), W.HBox([self.w_nm_token, self.w_nm_upload]),
-                      W.HBox([self.w_nm_my, self.w_nm_uploads]), W.HBox([self.w_nm_path, self.w_nm_up,
-                                                                         self.w_nm_browse]),
-                      self.w_nm_list, W.HBox([self.w_nm_lazy, self.w_nm_lazy_ref, self.w_nm_dl]), self.w_nm_status])
-        acc = W.Accordion(children=[box])
-        acc.set_title(0, "load from NOMAD (Oasis)")
-        acc.selected_index = None
-        return acc
+    def _nomad_state(self):
+        """NOMAD settings used by results, libraries and cluster jobs; they follow the panel of tab 1 (not
+        shown)."""
+        self.w_nm_url = W.Dropdown(options=[("production", "production"), ("test", "test"), ("custom", "custom")],
+                                   value="production")
+        self.w_nm_custom = W.Text()
+        self.w_nm_token = W.Password()
+        self.w_nm_upload = W.Text()
 
     def _nm_client(self):
         url = self.w_nm_custom.value.strip() if self.w_nm_url.value == "custom" else self.w_nm_url.value
         return NomadClient(url, self.w_nm_token.value, opener=getattr(self, "_nm_opener", None))
-
-    def _nm_list_uploads(self):
-        try:
-            ups = self._nm_client().uploads()
-        except NomadError as e:
-            self._status(self.w_nm_status, str(e), False)
-            return
-        self.w_nm_uploads.options = [(f"{n or '(no name)'} · {u}" + (" · published" if p else ""), u)
-                                     for u, n, p in ups]
-        self._status(self.w_nm_status, f"{len(ups)} upload(s)")
-
-    def _nm_browse(self):
-        uid = self.w_nm_upload.value.strip()
-        if not uid:
-            self._status(self.w_nm_status, "enter an upload ID", False)
-            return
-        try:
-            items = self._nm_client().listdir(uid, self.w_nm_path.value.strip("/"))
-        except NomadError as e:
-            self._status(self.w_nm_status, str(e), False)
-            return
-        base = self.w_nm_path.value.strip("/")
-        opts = []
-        for name, is_file, size in sorted(items, key=lambda t: (t[1], t[0].lower())):
-            p = f"{base}/{name}" if base else name
-            if not is_file:
-                opts.append((f"📁 {name}", ("dir", p)))
-            else:
-                opts.append((f"📄 {name}   ({(size or 0) / 1e9:.2f} GB)", ("file", p)))
-        self._nm_browsing = True
-        self.w_nm_list.options = opts
-        self.w_nm_list.value = None
-        self._nm_browsing = False
-        self._status(self.w_nm_status, f"{len(opts)} item(s) in /{base}")
-
-    def _nm_select(self, ch):
-        v = ch["new"]
-        if v and v[0] == "dir" and not getattr(self, "_nm_browsing", False):
-            self.w_nm_path.value = v[1]
-            self._nm_browse()
-
-    def _nm_open(self, is_ref):
-        v = self.w_nm_list.value
-        uid = self.w_nm_upload.value.strip()
-        if not v or v[0] != "file":
-            self._status(self.w_nm_status, "select a file", False)
-            return
-
-        def work():
-            cl = self._nm_client()
-            ds = fio.open_remote(cl, uid, v[1], det_bin=self.w_bin.value)
-            self.nomad_ctx = {"url": cl.url, "upload_id": uid, "path": v[1]}
-            self._set_dataset(ds, is_ref)
-            self._status(self.w_nm_status, f"opened lazily from NOMAD upload {uid}: {v[1]}")
-        self.job.run(work, err=lambda e: self._status(self.w_nm_status, str(e), False))
-
-    def _nm_download(self):
-        v = self.w_nm_list.value
-        uid = self.w_nm_upload.value.strip()
-        if not v or v[0] != "file":
-            self._status(self.w_nm_status, "select a file", False)
-            return
-
-        def work():
-            local = self._nm_client().download(uid, v[1], os.path.join(self.work_dir, "nomad_downloads"))
-            self._status(self.w_nm_status, f"downloaded to {local}")
-            self.log(f"downloaded {v[1]} -> {local}")
-            self._lib_refresh()
-        self.job_hpc.run(work, err=lambda e: self._status(self.w_nm_status, str(e), False))
 
     # ================================================================== tab 2
     def _tab_calibrate(self):
@@ -1008,13 +870,14 @@ class App:
         def work():                                     # NOMAD: in the background, next to computations here
             msg = f"calibration saved: {p}"
             try:
-                r = self.project.store([p], default_name=name) if self.project.connected else None
+                r = self.source.store([p], default_name=name) if self.source.writable else None
             except Exception as e:                                   # noqa: BLE001
                 r = None
                 msg += f"; not stored in NOMAD ({e})"
             if r:
-                msg += f"; stored in NOMAD project {r['upload_id']} ({r['folder'] or 'top folder'})"
-            elif self.project.connected and "not stored" not in msg:
+                v = next(iter(r.values()))
+                msg += f"; stored in NOMAD project {v['upload_id']} ({v['path']})"
+            elif self.source.signed_in and "not stored" not in msg:
                 msg += " (choose a NOMAD project in tab 1 to store it there too)"
             self.log(msg)
             self._list_cal()
@@ -1022,8 +885,8 @@ class App:
 
     def _nomad_api(self):
         from . import nomad_hpc as nh
-        if self.project.connected and self.project.token:
-            return nh.Api(self.project.url, self.project.token, retries=1)
+        if self.source.signed_in:
+            return nh.Api(self.source.url, self.source.token, retries=1)
         tok = self.w_nm_token.value.strip() if hasattr(self, "w_nm_token") else ""
         if self.nomad_ctx.get("url") and tok:
             return nh.Api(self.nomad_ctx["url"], tok, retries=1)
@@ -1037,8 +900,8 @@ class App:
             opts.append((f"here: {os.path.basename(f)}", ("local", f)))
         api = self._nomad_api()
         uploads = []
-        if self.project.connected and self.project.selected():
-            uploads.append(self.project.selected())
+        if self.source.upload_id:
+            uploads.append(self.source.upload_id)
         if self.nomad_ctx.get("upload_id"):
             uploads.append(self.nomad_ctx["upload_id"])
         for up in dict.fromkeys(uploads):
@@ -1545,23 +1408,15 @@ class App:
     def _nomad_target(self, default_name="fit4dstem libraries"):
         """(url, token, upload_id) where libraries go in NOMAD: the project of tab 1 (dashboard), else the
         NOMAD settings of tab 1 (API token, upload ID)."""
-        if self.project.connected:
-            uid = self.project.ensure(default_name)
-            if uid:
-                return self.project.url, self.project.token, uid
-        cl = self._nm_client()
-        uid = self.w_nm_upload.value.strip()
-        if not (cl.token and uid):
-            raise ValueError("no NOMAD project: choose one in tab 1 (or enter an API token and upload ID there)")
-        return cl.url, cl.token, uid
+        if not self.source.signed_in:
+            raise ValueError("no NOMAD login: connect in tab 1 (NOMAD login or API token) and choose a project")
+        uid = self.source.ensure_project(default_name)
+        return self.source.url, self.source.token, uid
 
     def _nomad_reader(self):
         """(client, upload_id) of the NOMAD project to list libraries from, or (None, None)."""
-        if self.project.connected and self.project.selected():
-            return NomadClient(self.project.url, self.project.token), self.project.selected()
-        uid = self.w_nm_upload.value.strip() if hasattr(self, "w_nm_upload") else ""
-        if uid and self.w_nm_token.value:
-            return self._nm_client(), uid
+        if self.source.connected and self.source.upload_id:
+            return NomadClient(self.source.url, self.source.token), self.source.upload_id
         return None, None
 
     # ------------------------------------------------------------------ libraries: list / load
@@ -2852,7 +2707,8 @@ class App:
         return W.VBox([meta_acc, W.HBox([self.w_out_name, self.w_nx]), self.w_nx_status,
                        W.HBox([self.w_eln_schema, self.w_eln]), self.w_eln_status,
                        W.HTML("<b>Workflow preview</b> (as NOMAD will show it after the upload)"), self.w_wf,
-                       W.HTML("<b>NOMAD upload</b> (settings of tab 1: URL, token, upload ID)"),
+                       W.HTML("<b>NOMAD upload</b>: into a subfolder of the project chosen in tab 1 (a new project is "
+                              "created if <i>new project</i> is chosen there)"), self.source.summary(),
                        W.HBox([self.w_nm_folder, self.w_nm_newname]), self.w_nm_push, self.w_nm_status4,
                        self.w_files_html])
 
@@ -2945,8 +2801,11 @@ class App:
             return
 
         def work():
-            r = self._nm_client().upload(files, upload_id=self.w_nm_upload.value.strip(),
-                                         folder=self.w_nm_folder.value.strip(), upload_name=self.w_nm_newname.value)
+            uid = self.w_nm_upload.value.strip()
+            r = self._nm_client().upload(files, upload_id=uid, folder=self.w_nm_folder.value.strip(),
+                                         upload_name=self.w_nm_newname.value)
+            if not uid and r.get("upload_id") and self.source.connected:          # the new project in tab 1
+                self.source.refresh(select=r["upload_id"])
             link = f" · <a href='{r['gui_url']}' target='_blank'>open in NOMAD</a>" if r.get("gui_url") else ""
             self.w_nm_status4.value = _html_ok(f"{r['files']} file(s) uploaded to {r['upload_id']}/{r['folder']}") \
                 + link
@@ -3327,12 +3186,12 @@ class App:
             if self.cal is None or self.cal.centre_map is None or self.cal.centre_map_source == "none":
                 raise ValueError("calibrate first: lattice, background and full pass (section 1 / tab 2)")
             data_url, data_upload, data_path = loc
-            if self.w_g_target.value == "project" and self.project.connected and self.project.selected():
-                url, token, upload = self.project.url, self.project.token, self.project.selected()
+            if self.w_g_target.value == "project" and self.source.signed_in and self.source.upload_id:
+                url, token, upload = self.source.url, self.source.token, self.source.upload_id
             else:
                 url, upload = data_url, data_upload
-                token = self.project.token if (self.project.connected and self.project.url.rstrip("/") ==
-                                               str(data_url).rstrip("/")) else self.w_nm_token.value.strip()
+                token = self.source.token if (self.source.connected and self.source.url.rstrip("/") ==
+                                              str(data_url).rstrip("/")) else self.w_nm_token.value.strip()
             if not token:
                 raise ValueError("no NOMAD login: use the dashboard in NOMAD or enter an API token in tab 1")
             sy, sx = self.ds.scan_shape

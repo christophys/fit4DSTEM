@@ -6,4 +6,4 @@ Thickness, crystal tilt, Ti displacement (and its variation along the beam), BaT
 projected electric field, pattern by pattern, by fitting plane-wave multislice rocking-curve libraries to
 non-overlapping CBED patterns.  See README.md.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"

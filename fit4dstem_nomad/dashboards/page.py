@@ -10,74 +10,33 @@ import os
 import shutil
 import tempfile
 import time
-import urllib.parse
 
 import ipywidgets as W
 import solara
 
+from emingest.datasource import api_candidates as _api_candidates
+from emingest.datasource import _h, nomad_token, public_api_url
 from fit4dstem.app import App
-from fit4dstem.nomad import NomadClient, NomadError
-
-
-def nomad_token(cookies):
-    raw = (cookies or {}).get("Authorization") or ""
-    if isinstance(raw, (list, tuple)):
-        raw = raw[0] if raw else ""
-    tok = urllib.parse.unquote(str(raw)).strip()
-    return tok[7:].strip() if tok.lower().startswith("bearer ") else tok
-
-
-def _h(headers, key):
-    v = (headers or {}).get(key) or (headers or {}).get(key.lower())
-    return (v[0] if isinstance(v, (list, tuple)) and v else v) or ""
 
 
 def api_candidates(headers, root_path):
-    out = []
-    env = os.environ.get("FIT4DSTEM_NOMAD_API")
-    if env:
-        out.append(env.rstrip("/"))
-    base = (root_path or "").split("/dashboards/")[0].rstrip("/")
-    host = _h(headers, "x-forwarded-host") or _h(headers, "host")
-    proto = _h(headers, "x-forwarded-proto") or "http"
-    if host:
-        out.append(f"{proto.split(',')[0].strip()}://{host.split(',')[0].strip()}{base}/api/v1")
-    try:
-        from nomad.config import config
-        out.append(config.api_url(ssl=False, api_host="localhost").rstrip("/") + "/v1")
-        out.append(config.api_url().rstrip("/") + "/v1")
-    except Exception:  # noqa: BLE001
-        pass
-    return list(dict.fromkeys(out))
+    """API URLs of this NOMAD (``FIT4DSTEM_NOMAD_API``, the app inside the server, the URL of the browser, the
+    configuration): see :func:`emingest.datasource.api_candidates`."""
+    return _api_candidates(headers, root_path, env_prefix="FIT4DSTEM")
 
 
-def connect(app, token, candidates, banner):
+def connect(app, token, candidates, banner, public_url=None):
+    """Tab 1 (data source panel): "this NOMAD" with the login of the NOMAD GUI."""
+    ok = app.source.use_this_nomad(token, candidates, public_url)
     if not token:
-        banner.value = "<small>Not signed in to NOMAD: open the dashboard from the NOMAD GUI, or use an API token " \
-                       "in tab 1.</small>"
-        return
-    err = ""
-    for url in candidates:
-        try:
-            NomadClient(url, token, timeout=10).me()
-        except NomadError as e:
-            err = str(e)
-            continue
-        app.w_nm_url.value = "custom"
-        app.w_nm_custom.value = url
-        app.w_nm_token.value = token
+        banner.value = "<small>Not signed in to NOMAD: open the dashboard from the NOMAD GUI, or enter an API " \
+                       "token in tab 1.</small>"
+    elif not ok:
+        banner.value = f"<small style='color:#b26a00'>NOMAD API not reachable from the app: " \
+                       f"{app.source.w_conn.value}</small>"
+    else:
         banner.value = ""                 # signed in: nothing to show above the title
-        try:
-            app.project.connect(url, token)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            app._nm_list_uploads()
-        except Exception:  # noqa: BLE001
-            pass
-        return
-    banner.value = f"<small style='color:#b26a00'>NOMAD API not reachable from the app: {err}</small>"
-
+    return ok and bool(token)
 
 
 STALE_HOURS = float(os.environ.get("DASHBOARD_SESSION_MAX_AGE_H", "24"))
@@ -159,7 +118,7 @@ def make_app(cookies=None, headers=None, root_path=None, work_dir=None):
               allowed_hosts=split("FIT4DSTEM_SSH_ALLOWED"),
               trusted_hosts=dict(v.split("=", 1) for v in split("FIT4DSTEM_SSH_HOSTKEYS") if "=" in v))
     banner = W.HTML()
-    connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner)
+    connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner, public_api_url(headers, root_path))
     app.ui.children = (banner,) + tuple(app.ui.children)
     app._browse(app.data_dir)
     app._lib_refresh()
