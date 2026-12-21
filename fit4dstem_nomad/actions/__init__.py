@@ -31,7 +31,8 @@ class Fit4DSTEMActionEntryPoint(ActionEntryPoint):
 
 fit4dstem_map_fit = Fit4DSTEMActionEntryPoint(
     name="fit4dstem: fit 4D-STEM maps with the parameters of a previous analysis",
-    description="Thickness, tilt, Ti displacement, strain, polarization and field maps of a 4D-STEM scan in an upload, "
+    description="User manual (PDF): https://github.com/christophys/fit4DSTEM/blob/main/docs/fitCBED_User_Manual.pdf — "
+                "Thickness, tilt, Ti displacement, strain, polarization and field maps of a 4D-STEM scan in an upload, "
                 "with calibration, crystal structures, libraries and fit options taken from a previous fit4dstem "
                 "result (NXem) or its ELN entry; NXem + ELN + workflow are added to the upload.",
 )
