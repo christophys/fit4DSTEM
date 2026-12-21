@@ -146,8 +146,10 @@ def test_no_password_without_https_and_only_allowed_hosts(tmp_path):
 
 
 def test_missing_ssh_library(tmp_path, monkeypatch):
+    from emingest import hpc_ssh
     from fit4dstem import submit
     monkeypatch.setattr(submit, "has_ssh", lambda: False)
+    monkeypatch.setattr(hpc_ssh, "has_ssh", lambda: False)        # the SSH session of the shared HPC block
     a = App(data_dir=str(tmp_path), work_dir=str(tmp_path / "w"))
     assert any("paramiko" in getattr(w, "value", "") for w in a.w_g_lib.children)
     with pytest.raises(SubmitError, match="pip install paramiko"):

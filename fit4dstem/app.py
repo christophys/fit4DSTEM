@@ -130,7 +130,9 @@ class App:
     results are written; ``server_mode``: no access to other folders of the server (NOMAD dashboard)."""
 
     def __init__(self, data_dir=None, work_dir=None, server_mode=False, secure=True, allowed_hosts=None,
-                 trusted_hosts=None):
+                 trusted_hosts=None, cookies=None):
+        from emingest.browserstore import BrowserStore
+        self.store = BrowserStore(cookies)  # settings remembered in the browser (never tokens or passwords)
         self.data_dir = os.path.abspath(data_dir or os.getcwd())
         self.work_dir = os.path.abspath(work_dir or os.path.join(os.getcwd(), "fit4dstem_results"))
         os.makedirs(self.work_dir, exist_ok=True)
@@ -2684,7 +2686,17 @@ class App:
         meta_acc = W.Accordion(children=[W.VBox(rows)])
         meta_acc.set_title(0, "metadata (NXem; * = required)")
         meta_acc.selected_index = None
-        self.w_out_name = W.Text(value="fit4dstem_results", description="file name", style=_S, layout=_L())
+        # where the results go: the results block shared by the dashboards (emingest.target)
+        from emingest.target import ResultTarget
+        self.target = ResultTarget(self.source, store=self.store, app="fit4dstem", what="fit of the 4D-STEM data",
+                                   work_dir=self.work_dir, default_folder=default_results_folder(),
+                                   base_name="fit4dstem_results",
+                                   codes={"exp": "4DSTEM", "meas": "Fit", "version": "v1"})
+        self.w_out_name = W.Text(value="fit4dstem_results", description="file name", style=_S, layout=_L(),
+                                 tooltip="from the base name / file naming convention of the results block below")
+        t = self.target
+        for w in [t.w_naming, t.w_base, *t.w_nc.values()]:
+            w.observe(lambda _c: setattr(self.w_out_name, "value", self.target.file_name("")), names="value")
         self.w_nx = W.Button(description="write NXem + validate", icon="save", button_style="primary",
                              layout=W.Layout(width="220px"))
         self.w_nx.on_click(lambda _: self._write_nxem())
@@ -2697,8 +2709,8 @@ class App:
         self.w_eln.on_click(lambda _: self._write_eln())
         self.w_eln_status = W.HTML()
         self.w_wf = W.HTML()
-        self.w_nm_folder = W.Text(value=default_results_folder(), description="NOMAD subfolder", style=_S, layout=_L())
-        self.w_nm_newname = W.Text(description="new upload name", style=_S, layout=_L())
+        self.w_nm_folder = self.target.w_folder
+        self.w_nm_newname = W.Text()
         self.w_nm_push = W.Button(description="upload results to NOMAD", icon="cloud-upload", button_style="warning",
                                   layout=W.Layout(width="230px"))
         self.w_nm_push.on_click(lambda _: self._nm_push())
@@ -2707,9 +2719,9 @@ class App:
         return W.VBox([meta_acc, W.HBox([self.w_out_name, self.w_nx]), self.w_nx_status,
                        W.HBox([self.w_eln_schema, self.w_eln]), self.w_eln_status,
                        W.HTML("<b>Workflow preview</b> (as NOMAD will show it after the upload)"), self.w_wf,
-                       W.HTML("<b>NOMAD upload</b>: into a subfolder of the project chosen in tab 1 (a new project is "
-                              "created if <i>new project</i> is chosen there)"), self.source.summary(),
-                       W.HBox([self.w_nm_folder, self.w_nm_newname]), self.w_nm_push, self.w_nm_status4,
+                       W.HTML("<hr><b>Results to NOMAD</b>: NXem, ELN, workflow and README.md go into the folder of "
+                              "the project below — the NOMAD and project of tab 1, or another NOMAD or project."),
+                       self.target.box, self.w_nm_push, self.w_nm_status4,
                        self.w_files_html])
 
     def metadata(self):
@@ -2794,6 +2806,37 @@ class App:
             f"<code>{os.path.basename(f)}</code> ({os.path.getsize(f) / 1e6:.1f} MB)" for f in fs) or "none") + \
             "</small>"
 
+    def _readme_file(self, files):
+        """README.md of the folder of the results (if chosen and the folder has none yet), or None."""
+        t = self.target
+        if not t.w_readme.value or t.readme_exists():
+            return None
+        from . import __version__
+        ctx = getattr(self, "nomad_ctx", None) or {}
+        inputs = []
+        for d, lab in ((self.ds, "4D-STEM data set (specimen)"), (self.ds_ref, "vacuum reference scan")):
+            if d is not None:
+                where = (f"NOMAD {ctx.get('url', '')} upload {ctx.get('upload_id')}: {ctx.get('path')}"
+                         if d is self.ds and ctx else d.meta.get("source_file", d.name))
+                inputs.append((where, lab))
+        par = [("energy (keV)", self.w_E.value), ("convergence (mrad)", self.w_alpha.value),
+               ("scan step (nm)", self.w_step.value)]
+        try:
+            par += [(k, v) for k, v in self._options().__dict__.items() if isinstance(v, (int, float, str, bool))]
+        except Exception:  # noqa: BLE001
+            pass
+        desc = {".nxs": "NXem / NeXus file with the fitted maps", ".yaml": "NOMAD ELN entry / workflow",
+                ".svg": "workflow", ".npz": "maps / library", ".json": "parameters"}
+        text = t.readme("Fit of 4D-STEM data (fit4DSTEM)", "maps of thickness, tilt and displacements fitted to "
+                        "the diffraction patterns", files=[(os.path.basename(f), desc.get(
+                            os.path.splitext(f)[1].lower(), "result")) for f in files], inputs=inputs,
+                        parameters=par, software=f"fit4DSTEM {__version__}", exp="4DSTEM", meas="Fit")
+        path = os.path.join(self.work_dir, "readme", time.strftime("%Y%m%d_%H%M%S"), "README.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
     def _nm_push(self):
         files = [f for f in dict.fromkeys(self.generated_files) if os.path.isfile(f)]
         if not files:
@@ -2801,11 +2844,11 @@ class App:
             return
 
         def work():
-            uid = self.w_nm_upload.value.strip()
-            r = self._nm_client().upload(files, upload_id=uid, folder=self.w_nm_folder.value.strip(),
-                                         upload_name=self.w_nm_newname.value)
-            if not uid and r.get("upload_id") and self.source.connected:          # the new project in tab 1
-                self.source.refresh(select=r["upload_id"])
+            send = list(files)
+            rd = self._readme_file(files)
+            if rd:
+                send.append(rd)
+            r = self.target.upload(send)
             link = f" · <a href='{r['gui_url']}' target='_blank'>open in NOMAD</a>" if r.get("gui_url") else ""
             self.w_nm_status4.value = _html_ok(f"{r['files']} file(s) uploaded to {r['upload_id']}/{r['folder']}") \
                 + link
@@ -2939,35 +2982,34 @@ class App:
                                     layout=W.Layout(width="360px"))
         self.w_g_jtok = W.Password(description="token for the cluster", placeholder="automatic", style=_S,
                                    layout=W.Layout(width="420px"))
-        # direct start: SSH login from the dashboard
+        # where it runs: the HPC block shared by the dashboards (emingest.hpc): SLURM cluster over SSH (server,
+        # login, SLURM settings of the server: remembered in the browser, never the password) or Galaxy
+        from emingest.hpc import HpcPanel
+        from .submit import Cluster
         self.w_g_lib = W.VBox(self._ssh_library())
-        self.w_g_shost = tx(os.environ.get("FIT4DSTEM_SSH_HOST", ""), "login node of the cluster", "420px",
-                            "hpc.example.org")
-        self.w_g_user = tx("", "user name")
-        self.w_g_pass = W.Password(description="password", style=_S, layout=W.Layout(width="260px"))
-        self.w_g_code = W.Password(description="one-time code", placeholder="only if asked for", style=_S,
-                                   layout=W.Layout(width="260px"))
-        self.w_g_trust = W.Checkbox(value=False, description="the fingerprint is correct", indent=False,
-                                    layout=W.Layout(display="none"))
-        self.w_g_ssh = W.HTML()
-        self.w_g_out = W.Textarea(layout=W.Layout(width="98%", height="170px"), disabled=True)
-
-        def hbtn(text, fn, icon, style="", width="200px"):
-            b = W.Button(description=text, icon=icon, button_style=style, layout=W.Layout(width=width))
-            b.on_click(lambda _: self.job_hpc.run(fn, err=lambda e: self._status(self.w_g_ssh, str(e), False)))
-            return b
-        b_lo = W.Button(description="log out", icon="sign-out", layout=W.Layout(width="110px"))
-        b_lo.on_click(lambda _: self._g_logout())
-        g_row = W.HBox([hbtn("log in and start", self._g_submit, "paper-plane", "primary"),
-                        hbtn("queue and log", self._g_queue, "refresh", width="150px"),
-                        hbtn("cancel the job", self._g_cancel, "ban", width="150px"),
-                        hbtn("delete data of the job", self._g_clean, "trash", width="200px"), b_lo])
+        self.hpc = HpcPanel(
+            app="fit4dstem", store=self.store, cluster_cls=Cluster, server_mode=self.server_mode,
+            secure=self.secure, allowed_hosts=self.allowed_hosts, trusted=self.trusted, work_dir=self.work_dir,
+            runner=lambda go: self.job_hpc.run(go), log=self.log, ssh_host_env="FIT4DSTEM_SSH_HOST",
+            slurm_defaults={"partition": "gpu_a100", "gres": "a10080gb", "account": "",
+                            "modules": "python/3.12.3 cuda/12.9.0", "venv": "~/venvs/fit4dstem", "email": ""},
+            job_name=lambda: self.staged["name"] if self.staged else self._g_job_name(),
+            actions={"submit": self._g_submit, "status": self._g_queue, "cancel": self._g_cancel,
+                     "clean": self._g_clean, "logout": self._g_logout},
+            galaxy_inputs=self._g_galaxy_inputs, lib=self.w_g_lib, labels={"submit": "log in and start"},
+            on_galaxy_results=self._g_galaxy_results)
+        h = self.hpc
+        self.w_g_part, self.w_g_gres, self.w_g_account = h.w_slurm["partition"], h.w_slurm["gres"], \
+            h.w_slurm["account"]
+        self.w_g_modules, self.w_g_venv, self.w_g_email = h.w_slurm["modules"], h.w_slurm["venv"], h.w_slurm["email"]
+        self.w_g_shost, self.w_g_user, self.w_g_pass, self.w_g_code = h.w_host, h.w_user, h.w_pass, h.w_code
+        self.w_g_trust, self.w_g_ssh, self.w_g_out = h.w_trust, h.w_msg, h.w_out
+        self.w_g_host, self.w_g_cmd = h.w_alias, h.w_cmd
+        h.w_slurm["gres"].tooltip = "gpu:<type>:<n>; empty: gpu:<n>"
         self.w_g_go = W.Button(description="prepare the package and store it in NOMAD", icon="cloud-upload",
                                button_style="primary", layout=W.Layout(width="360px"))
         self.w_g_go.on_click(lambda _: self._g_prepare())
         self.w_g_status = W.HTML()
-        self.w_g_cmd = W.Textarea(layout=W.Layout(width="98%", height="96px"), placeholder="the start command "
-                                  "appears here")
         self._g_estimate()
 
         def sec(t):
@@ -2990,10 +3032,10 @@ class App:
             W.HBox([self.w_g_classify, self.w_g_mtest]), W.HBox([self.w_g_period, self.w_g_mix, self.w_g_conf]),
             sec("4 Priors"), W.HBox([self.w_g_sigt, self.w_g_tprior, self.w_g_sdepth]),
             W.HBox([self.w_g_strain, self.w_g_central]),
-            sec("5 SLURM"), W.HBox([self.w_g_part, self.w_g_gres, self.w_g_time, self.w_g_epj]),
+            sec("5 Where it runs: SLURM cluster or Galaxy"), self.hpc.settings_box,
+            sec("SLURM job"), W.HBox([self.w_g_time, self.w_g_epj, self.w_g_name]),
             W.HBox([self.w_g_nodes, self.w_g_maxn, self.w_g_gpn, self.w_g_tpg]),
-            W.HBox([self.w_g_cpus, self.w_g_mem, self.w_g_account]), W.HBox([self.w_g_modules, self.w_g_venv]),
-            W.HBox([self.w_g_email, self.w_g_name]), W.HBox([self.w_g_spv]), self.w_g_info,
+            W.HBox([self.w_g_cpus, self.w_g_mem, self.w_g_spv]), self.w_g_info,
             sec("6 NOMAD and start"), W.HBox([self.w_g_target, self.w_g_folder]),
             W.HBox([self.w_g_days, self.w_g_chunk, self.w_g_jtok]),
             W.HTML("<small><b>token for the cluster</b>: leave empty to have one made (a personal access token for "
@@ -3008,15 +3050,7 @@ class App:
                    "still uses. <i>delete data of the job</i> (section 7) does the same for a job that is already "
                    "finished.</small>"),
             self.w_g_go, self.w_g_status,
-            sec("7 Start on the cluster"),
-            W.HTML("<small>Log in from here: the password (and one-time code) is used for this login only and is "
-                   "not stored. The computer that runs this dashboard must reach the login node. The start script "
-                   "runs detached on the login node, so closing the dashboard does not stop it.</small>"),
-            self.w_g_lib, W.HBox([W.VBox([self.w_g_shost, self.w_g_user]), W.VBox([self.w_g_pass, self.w_g_code])]),
-            self.w_g_trust, g_row, self.w_g_ssh, self.w_g_out,
-            W.HTML("<small><b>Or start it from your computer</b> (ssh key, VPN): run this command in a terminal. It "
-                   "contains an access token, so do not pass it on.</small>"),
-            self.w_g_host, self.w_g_cmd])
+            sec("7 Start it"), self.hpc.run_box])
 
     def _g_slurm(self):
         nodes, maxn = int(self.w_g_nodes.value), int(self.w_g_maxn.value)
@@ -3251,7 +3285,8 @@ class App:
                                   token_days=int(self.w_g_days.value), progress=prog, log=self.log,
                                   job_token=self.w_g_jtok.value)
             self.w_g_cmd.value = r["command"]
-            self.staged = dict(r, name=name)
+            self.staged = dict(r, name=name, tar=_tar)
+            self.hpc.remember_server()
             from .nomad_project import gui_url
             link = gui_url(url, upload)
             n_fine = sum(p["kind"] == "finest" for p in P)
@@ -3297,35 +3332,32 @@ class App:
         self.w_g_lib.children = [self.w_g_libst]
 
     def _g_login(self):
-        from .submit import Cluster, SubmitError, UnknownHost
-        if self.cluster is not None and self.cluster.connected:
-            return self.cluster
-        if not self.secure:
-            raise SubmitError("this page was not loaded through https: a password entered here could be read on the "
-                              "way. Use the start command below.")
-        c = Cluster(self.w_g_shost.value, self.w_g_user.value.strip(), self.trusted)
-        if self.allowed_hosts and c.host not in self.allowed_hosts:
-            raise SubmitError("this dashboard may only connect to: " + ", ".join(self.allowed_hosts))
-        pending = getattr(self, "_pending_key", None)
-        if self.w_g_trust.value and pending and pending[0] == c.label:
-            self.trusted[c.label] = pending[1]
-        if not self.w_g_pass.value:
-            raise SubmitError("enter your password for the cluster")
-        self.job_hpc.progress(0.05, f"connecting to {c.label}")
-        try:
-            c.connect(self.w_g_pass.value, self.w_g_code.value)
-        except UnknownHost as e:
-            self._pending_key = (e.host, e.fingerprint)
-            self.w_g_trust.value, self.w_g_trust.layout.display = False, ""
-            raise SubmitError(f"{e}. Compare the fingerprint with the one published by your computing centre, tick "
-                              "the box below and press the button again. Your password has not been sent.") from None
-        finally:
-            self.w_g_code.value = ""
-        self.w_g_pass.value = ""
-        self.w_g_trust.layout.display = "none"
-        self.cluster = c
-        self.log(f"logged in to {c.label} as {c.user}")
-        return c
+        """The SSH session of the HPC block (logs in if needed)."""
+        self.job_hpc.progress(0.05, "connecting")
+        self.cluster = self.hpc.login()
+        return self.cluster
+
+    def _g_galaxy_inputs(self):
+        """Files of the job for Galaxy: the package (prepared in section 6) and the data set in NOMAD."""
+        out = []
+        if self.staged and self.staged.get("tar") and os.path.isfile(self.staged["tar"]):
+            out.append({"name": os.path.basename(self.staged["tar"]), "path": self.staged["tar"]})
+        loc = self._g_data_location()
+        if loc is not None and self.source.connected:
+            _url, up, path = loc
+            out.append({"name": os.path.basename(path), "nomad": (self.source.client, up, path)})
+        return out
+
+    def _g_galaxy_results(self, paths):
+        """Outputs of the Galaxy job: into the folder of the results (tab 4)."""
+        self.generated_files.extend(paths)
+        self._files_html()
+        if self.target.signed_in:
+            r = self.target.upload([(p, os.path.basename(p)) for p in paths])
+            self._status(self.hpc.w_gmsg, f"{len(paths)} result file(s) of Galaxy stored in NOMAD "
+                                          f"{r['upload_id']}/{r['folder']}")
+        else:
+            self._status(self.hpc.w_gmsg, f"{len(paths)} result file(s) of Galaxy fetched (tab 4: upload them)")
 
     def _g_staged_name(self):
         if self.staged is None:
@@ -3364,10 +3396,8 @@ class App:
         self._status(self.w_g_ssh, last, "nothing was deleted" not in last)
 
     def _g_logout(self):
-        if self.cluster is not None:
-            self.cluster.close()
-        self.cluster, self.w_g_pass.value = None, ""
-        self._status(self.w_g_ssh, "logged out")
+        self.hpc.logout()
+        self.cluster = None
 
 
 def main(data_dir=None, work_dir=None):

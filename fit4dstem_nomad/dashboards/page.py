@@ -116,7 +116,8 @@ def make_app(cookies=None, headers=None, root_path=None, work_dir=None):
     split = lambda k: [v.strip() for v in os.environ.get(k, "").split(",") if v.strip()]  # noqa: E731
     app = App(data_dir=data, work_dir=work_dir, server_mode=True, secure=is_secure(headers),
               allowed_hosts=split("FIT4DSTEM_SSH_ALLOWED"),
-              trusted_hosts=dict(v.split("=", 1) for v in split("FIT4DSTEM_SSH_HOSTKEYS") if "=" in v))
+              trusted_hosts=dict(v.split("=", 1) for v in split("FIT4DSTEM_SSH_HOSTKEYS") if "=" in v),
+              cookies=cookies)
     banner = W.HTML()
     connect(app, nomad_token(cookies), api_candidates(headers, root_path), banner, public_api_url(headers, root_path))
     app.ui.children = (banner,) + tuple(app.ui.children)
