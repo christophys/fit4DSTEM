@@ -125,6 +125,9 @@ class Job:
             self.thread.start()
 
 
+MANUAL_URL = "https://github.com/christophys/fit4DSTEM/blob/main/docs/fitCBED_User_Manual.pdf"
+
+
 class App:
     """The GUI.  ``data_dir``: folder shown in the file browser (and searched for libraries); ``work_dir``: where
     results are written; ``server_mode``: no access to other folders of the server (NOMAD dashboard)."""
@@ -192,8 +195,8 @@ class App:
         for i, t in enumerate(("1 Load", "2 Calibrate", "3 Fit maps", "4 Export", "5 GPU cluster")):
             self.tabs.set_title(i, t)
         head = W.HTML(f"<h3 style='margin:4px 0'>fit4dstem {__version__} – 4D-STEM CBED maps of ferroelectric "
-                      f"superlattices</h3><small>thickness · tilt · Ti displacement · strain · field · NXem/NOMAD"
-                      f"</small>")
+                      f"superlattices</h3><small>thickness · tilt · Ti displacement · strain · field · NXem/NOMAD · "
+                      f"<a href='{MANUAL_URL}' target='_blank' rel='noopener'>User manual (PDF)</a></small>")
         self.ui = W.VBox([head, self.tabs, self.job.box, self.job_hpc.box, W.HTML("<b>log</b>"), self.log_box])
 
     # ================================================================== tab 1
@@ -3015,11 +3018,12 @@ class App:
         def sec(t):
             return W.HTML(f"<b>{t}</b>")
         return W.VBox([
-            W.HTML("The whole field of view is reconstructed on a GPU cluster: one averaged pattern per line along "
-                   "the layers, then halves, quarters, … down to one pattern per unit-cell column, then epochs on "
-                   "the finest grid (parametrized ptychography with back-propagated gradients). Prepare it here; "
-                   "the package goes into the NOMAD project, the cluster fetches it and the data set from NOMAD "
-                   "(in chunks) and pushes the maps of every epoch back to the same project."),
+            W.HTML("The whole field of view is reconstructed on a GPU cluster (parametrized ptychography with "
+                   "back-propagated gradients): start values from line fits (thickness, tilt gradient, perfect "
+                   "crystal), then, with the schedule <i>spline</i>, Ti displacements and tilt on a coarse "
+                   "cubic-spline grid, then epochs per unit-cell column. Prepare it here; the package goes into the "
+                   "NOMAD project, the cluster fetches it and the data set from NOMAD (in chunks) and pushes the "
+                   "maps of every epoch back to the same project."),
             sec("1 Calibration (tab 2) and start values (tab 3)"), W.HBox([b_chk, b_lat, b_bg, b_full]),
             self.w_g_check,
             sec("2 Sample model"), W.HBox([self.w_g_region, self.w_g_init]),

@@ -12,6 +12,7 @@ class FourDSTEMSchemaEntryPoint(SchemaPackageEntryPoint):
 
 fourdstem_schema = FourDSTEMSchemaEntryPoint(
     name="fit4dstem 4D-STEM measurement",
-    description="ELN of a 4D-STEM (CBED mapping) measurement analysed with fit4dstem, based on the "
+    description="User manual (PDF): https://github.com/christophys/fit4DSTEM/blob/main/docs/fitCBED_User_Manual.pdf — "
+                "ELN of a 4D-STEM (CBED mapping) measurement analysed with fit4dstem, based on the "
                 "MappingMeasurement of nomad-measurements.",
 )

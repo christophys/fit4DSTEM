@@ -6,6 +6,8 @@ rocking curves to non-overlapping CBED patterns of a 4D-STEM scan. It was writte
 superlattices with polar vortices, such as those of [Hevelke et al., *Nat. Commun.* 17, 9648 (2026)](https://doi.org/10.1038/s41467-026-77270-0),
 mapped by diffraction at **60 kV** on a Nion HERMES instead of by HAADF imaging at 200 kV.
 
+**User manual for beginners (fitCBED):** [PDF](docs/fitCBED_User_Manual.pdf) (opens in the browser) · [PowerPoint](docs/fitCBED_User_Manual.pptx)
+
 The tool is a widget app with four tabs. It runs in **Jupyter**, as a **Voilà** or **Solara** web app, and as a
 **NOMAD dashboard**, with lazy loading from a NOMAD Oasis.
 

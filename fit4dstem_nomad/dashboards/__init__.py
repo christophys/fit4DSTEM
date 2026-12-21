@@ -33,7 +33,8 @@ class Fit4DSTEMDashboardEntryPoint(DashboardEntryPoint):
 
 fit4dstem_dashboard = Fit4DSTEMDashboardEntryPoint(
     name="4D-STEM CBED fitting",
-    description="Maps of thickness, tilt, Ti displacement, strain and field from 4D-STEM data of ferroelectric "
+    description="User manual (PDF): https://github.com/christophys/fit4DSTEM/blob/main/docs/fitCBED_User_Manual.pdf — "
+                "Maps of thickness, tilt, Ti displacement, strain and field from 4D-STEM data of ferroelectric "
                 "superlattices; lazy loading from NOMAD uploads, NXem export, ELN and workflow.",
     id_url_safe="fit4dstem",
     launch_modes=["embedded", "tab"],
