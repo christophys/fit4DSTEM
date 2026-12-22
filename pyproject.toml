@@ -19,7 +19,7 @@ dependencies = [
     "scikit-image",
     "ase",
     "ipywidgets>=8",
-    "emingest @ git+https://github.com/christophys/EMingest.git@2bc1a0eaa69cf57e95ebcae53f6b11e635e62cee",   # tab 1: the data source panel shared by the NOMAD dashboards
+    "emingest @ git+https://github.com/christophys/EMingest.git@df37f6d49eb23deb2399f8b1fdf374122f89a475",   # tab 1: the data source panel shared by the NOMAD dashboards
     "pyyaml",
     "paramiko>=3",            # direct start of cluster jobs from the dashboard (SSH)
 ]

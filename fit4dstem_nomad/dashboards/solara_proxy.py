@@ -159,6 +159,7 @@ class SolaraProcess:
         self._live = (0.0, [])                    # (mtime, ports) of the shared list, for non-owners
         self._port_mtime = 0.0
         self._watcher = None
+        self._stopped = threading.Event()
         self._mutex = threading.RLock()
         # one shared server per group of worker processes (same parent, i.e. the gunicorn master, and same
         # Python environment); other NOMAD installations on the same computer get their own
@@ -281,6 +282,10 @@ class SolaraProcess:
         return False
 
     def stop(self):
+        self._stopped.set()
+        w = self._watcher
+        if w is not None and w is not threading.current_thread():
+            w.join(WATCH_SECONDS + 15)
         procs = [self.proc] + [p for p, _ in self.draining.values()]
         for p in procs:
             if p is not None and p.poll() is None:
@@ -323,8 +328,7 @@ class SolaraProcess:
 
     def _watch_loop(self):
         last_drain = 0.0
-        while True:
-            time.sleep(WATCH_SECONDS)
+        while not self._stopped.wait(WATCH_SECONDS):
             try:
                 d, m = read_overlay()
                 if d and (d, m) != (self.overlay, self.overlay_mtime):
